@@ -1,5 +1,5 @@
 ---
-description: Premium design standards for any UI work (anti-slop bans, component stack, the review loop). Auto-loads when touching UI files; also read it explicitly for any design task.
+description: Premium design standards for any UI work (anti-slop bans, favicons that show the real logo, component stack, the review loop). Auto-loads when touching UI files; also read it explicitly for any design task.
 paths:
   - "**/*.tsx"
   - "**/*.jsx"
@@ -48,6 +48,22 @@ holds it (200 = the logo, 404 = the globe):
     curl -s -o /dev/null -w "%{http_code}" "https://t1.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=https://<domain>&size=64"
 
 then request indexing of the home page. Google takes days to weeks to show a new icon.
+
+**A 200 does not prove it is YOUR logo (29 Nov 2026, a live mobile app).** That check passed for five
+months while Google showed Vercel's triangle beside every a live mobile app result. create-next-app's
+`app/favicon.ico` (the Vercel triangle, md5 `c30c7d42707a47a3f4591831641e50dc`) was never
+replaced, Next lists it FIRST on every page, and the real icons beside it were 1220 px JPEGs
+named `.ico` and `.png`, so the template file was the only well-formed icon. On every site:
+- replace `app/favicon.ico` and delete the template's `public/vercel.svg`, `next.svg`,
+  `file.svg`, `globe.svg` and `window.svg` on day one;
+- make every icon file what its name says, at the size its link claims (open it with PIL and
+  print `format` and `size`);
+- `curl -s https://<domain>/favicon.ico | md5sum` must not print the hash above, and open the
+  faviconV2 URL as an image and LOOK at it;
+- build the icons from the app's 1024 px store icon when there is one, with the mark inside the
+  centre 80%: Google and Android crop icons to a circle;
+- save the ICO's frames as RGBA. A store icon has no alpha, and Next's build (Turbopack) fails
+  on an ICO with RGB PNG frames: "The PNG is not in RGBA format!" (a live mobile app's first preview).
 
 ## Component stack (per project)
 shadcn/ui is the base, pulled via the shadcn CLI (`npx shadcn@latest search`, `view`,

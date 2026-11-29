@@ -1,5 +1,5 @@
 ---
-description: The platform lies quietly. Supabase, Vercel and Next traps that fail silently, learned across a live web game 2026-05 to 2026-10 (PostgREST 1,000-row cap, env vars need a redeploy, CDN cache keys, noindex on rewrites, RLS deny-all, 1fr grids, crashing tests, first push goes to production). Loads when Supabase, SQL, API routes, config or scripts are touched.
+description: The platform lies quietly. Supabase, Vercel and Next traps that fail silently, learned across a live web game 2026-05 to 2026-10 (PostgREST 1,000-row cap, env vars need a redeploy, CDN cache keys, noindex on rewrites, RLS deny-all, 1fr grids, crashing tests, first push goes to production, the open vercel.app copy of the site). Loads when Supabase, SQL, API routes, config or scripts are touched.
 paths:
   - "**/supabase/**"
   - "**/*.sql"
@@ -77,6 +77,17 @@ plain `node script.mjs`.
 first push of a feature branch as `target: production` and aliased it to `<project>.vercel.app`;
 every later push built as a preview. So on any new project, put `main` live first (create the
 project, then deploy `main` or push to it) before any branch push, or unmerged code goes live.
+
+**10. THE PRODUCTION `<project>.vercel.app` ADDRESS SERVES THE WHOLE SITE, OPEN TO SEARCH ENGINES.**
+Measured 29 Nov 2026 (a live mobile app): `mobile-app.vercel.app` answered 200 with no
+`X-Robots-Tag`, while the team address and previews get Vercel's own noindex. Canonical tags had
+kept it out of the index, but it is a full copy of the site under Vercel's name. Send
+`X-Robots-Tag: noindex` for that exact host from `next.config` `headers()`, with
+`has: [{ type: "host", value: "<project>\\.vercel\\.app" }]`: Next matches it as `^value$`, with
+the port dropped and lowercased; test it with `matchHas` from
+`next/dist/shared/lib/router/utils/prepare-destination`. Not the redirect Vercel's docs also
+offer: they do not say which address cron jobs are called on, and a redirect could stop them
+without a word. After the deploy, `curl -sI` both hosts: noindex on the vercel.app one only.
 
 **The general rule behind all of them: if a failure would be invisible, go and look.** Query the
 live table, dump the header, replay the real function over real rows. Every number in this section

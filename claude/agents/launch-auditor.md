@@ -170,7 +170,8 @@ These ship-day items are easy to miss and embarrassing in public.
 - [ ] `robots.txt` present and correct (production: not `Disallow: /` unless intentional)
 - [ ] `sitemap.xml` present and current
 - [ ] OG image / Twitter card meta tags configured per route
-- [ ] Favicon Google can show: the real logo (not the framework default) as `favicon.ico` plus a square PNG `rel=icon` of 192 px or more. An SVG alone never shows in Google Search (it shows a grey globe). After launch, Google's favicon service returns 200, not 404 (the check is in rules/design.md)
+- [ ] Favicon Google can show: the real logo (not the framework default) as `favicon.ico` plus a square PNG `rel=icon` of 192 px or more. An SVG alone never shows in Google Search (it shows a grey globe). After launch, Google's favicon service returns 200, not 404, AND the image it returns is the logo: create-next-app's `app/favicon.ico` replaced, the template's `public/*.svg` deleted, every icon file the format and size its name says (a live mobile app showed Vercel's triangle in Google for five months; the checks are in rules/design.md)
+- [ ] The production `<project>.vercel.app` address sends `X-Robots-Tag: noindex` and the real domain does not (rules/platform-quirks.md, 10)
 - [ ] Analytics tag installed (PostHog / Vercel Analytics / Plausible / etc.)
 - [ ] 404 page is on-brand, not the framework default
 - [ ] Error boundary / 500 page is on-brand, not the framework default
