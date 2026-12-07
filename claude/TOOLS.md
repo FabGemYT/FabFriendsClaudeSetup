@@ -84,7 +84,8 @@ user merges to main. Never run `vercel --prod` (deny-listed by design). Skill:
 - **The bill:** `node --env-file=~/.claude/.env.local ~/.claude/bin/vercel-bill.mjs [project]`
   gives the daily cost per project and flags spikes.
 - **Who is calling:** only the dashboard's Firewall > Traffic view shows user agents (24 hours).
-  The CLI's logs have none, and `--query "userAgent:..."` is silently ignored.
+  The CLI's logs have none, and `--query "userAgent:..."` is silently ignored. Off main,
+  `vercel logs` needs `--no-branch`, or it shows only the current branch's logs.
 - **Blocking a scraper:** firewall rules are `vercel firewall rules add|edit` plus
   `vercel firewall publish`. They are free, and denied requests are not billed.
 - **At launch:** a site with real traffic gets the "Block Lightpanda scraper" deny rule.

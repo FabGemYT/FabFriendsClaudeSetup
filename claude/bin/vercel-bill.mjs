@@ -7,7 +7,9 @@
 // No project: one line per project with its total and its last day. With a project: one line
 // per day with the three services that cost most. A day costing over 3x the median of the 14
 // days before it (and over $2) is flagged. Rows come from GET /v1/billing/charges (one row per
-// service, region and day; summed here).
+// service, region and day; summed here). The dollars are for trends: the API applies the plan's
+// included allowances relative to the window asked for, so invoice totals come from the
+// project's Usage tab (measured 7 Dec 2026: the same 19 days read $729 to $797).
 const args = process.argv.slice(2);
 const opt = (k, d) => args.find((a) => a.startsWith(`--${k}=`))?.split("=")[1] ?? d;
 const project = args.find((a) => !a.startsWith("--"));
@@ -79,4 +81,5 @@ if (!project) {
     console.log(`${d}  ${$(t).padStart(8)}${flag(project, d) ? "  ⚠" : "   "}  ${top}`);
   }
   console.log(`\ntotal ${$(sum)}. ⚠ = over 3x the median of the 14 days before. Who is calling: dashboard > Firewall > Traffic (rules/vercel-cost.md).`);
+  console.log("Dollars show trends; the invoice's totals are on the project's Usage tab.");
 }

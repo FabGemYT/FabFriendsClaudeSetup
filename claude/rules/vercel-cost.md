@@ -31,6 +31,8 @@ There were two causes, and the order of the sections below is the order to check
   - `vercel logs --json` has no user-agent field.
   - `vercel logs --query "userAgent:X"` silently ignores the field and returns the newest
     unfiltered lines (50 per call). Every "bot" came back identical.
+  - `vercel logs` also filters to the current git branch unless given `--no-branch`: on a PR
+    branch, production's logs come back empty.
 - **What it was:**
   - "Lightpanda/1.0", a free headless browser, sent 15.3M of 16.2M requests a day.
   - It came through thousands of home connections (Turk Telekom, Iraqi, Uzbek, Moroccan and
@@ -55,6 +57,10 @@ There were two causes, and the order of the sections below is the order to check
   - A scraper that renames itself keeps its JA4: add a second rule on `ja4_digest`, also
     watch-only first.
   - Never block home IP addresses: real users share them.
+  - For several projects at once, the REST call applies the rule live, with no publish step:
+    `PATCH /v1/security/firewall/config?projectId=<id>&teamId=<team>` with
+    `{"action":"rules.insert","id":null,"value":{...}}`. Done for four sites on 7 Dec; each
+    tested afterwards: scraper 403, browser and Googlebot 200.
   - The rule belongs in a new site's launch checklist: free, and Lightpanda has no legitimate
     reason to read the owner's sites.
 - **Never block search or AI-search crawlers** (Googlebot, bingbot, OAI-SearchBot,
@@ -130,7 +136,17 @@ There were two causes, and the order of the sections below is the order to check
   It prints each project's daily cost and the services that moved, and flags any day above 3x
   its 14-day median. Run it when a session touches a Vercel project's caching, pages or
   regions, and on every "is everything working".
-- **The usage page:** the project's Usage tab shows the billing cycle's totals per service. The
-  cycle starts on the 3rd.
+- **Money totals come from the Usage tab, not the API.**
+  - The project's Usage tab shows the billing cycle's totals per service: Current or Previous
+    Billing Cycle. The cycle starts on the 3rd at midnight, Pacific time.
+  - The billing API applies the plan's included allowances relative to the window you ask
+    for, so the same days show different dollars. 18 Nov to 6 Dec came out between $729 and
+    $797 depending on the window.
+  - Use the API, and `bin/vercel-bill.mjs`, for daily trends and spikes; use the Usage tab for
+    what the invoice says.
 - **An alert is the owner's:** Spend Management (team Settings > Billing) can email the owner at a threshold.
   Money settings are the owner's; recommend it once, never change it.
+  - A budget emails at 50%, 75% and 100%.
+  - It counts on-demand charges after the plan's $20 included credit.
+  - A budget set after a spike trips on spend that already happened. The owner's $300 budget, set
+    7 Dec, stood at $239.88 that day.
