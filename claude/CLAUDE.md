@@ -3,8 +3,9 @@
 This file is the always-loaded core: decisions and standing rules only. Evidence, history and
 lessons live where they are read on demand: `TOOLS.md` (how every tool is used, the guard
 incident record), `rules/payments.md`, `rules/inbound-email.md`, `rules/platform-quirks.md`,
-`rules/web-design-lessons.md` and `rules/the-goal.md` (lessons that load when their files are
-touched, or on request), and `rules/secrets-map.md` (this owner's credential inventory).
+`rules/vercel-cost.md`, `rules/web-design-lessons.md` and `rules/the-goal.md` (lessons that load
+when their files are touched, or on request), and `rules/secrets-map.md` (this owner's
+credential inventory).
 
 **This file comes from a shared setup and is replaced on every "update my setup".** Everything
 personal lives in `about-me.md`, which updates never touch: who the owner is, what they build,
@@ -326,6 +327,10 @@ touched. Read it explicitly before planning in its area.
 - `rules/inbound-email.md`: Resend webhooks, bare-domain URLs, Razorpay's full-PUT webhooks.
 - `rules/platform-quirks.md`: PostgREST's silent 1,000-row cap, env vars need a redeploy, a new
   Vercel project builds its first push as production.
+- `rules/vercel-cost.md`: a Vercel bill that grew a hundredfold unnoticed. When requests jump,
+  read Firewall > Traffic user agents first; block scrapers for free, never search crawlers;
+  price a page set before shipping it; no big objects in client props; static pages refresh
+  monthly; `bin/vercel-bill.mjs` shows the bill.
 - `rules/web-design-lessons.md`: the whole hero on the first screen, phone frames, what reads as
   AI, design reviews, product photos, tier pricing, emails, canvas mockups.
 - `TOOLS.md`: per-tool detail, the guard inventory, the incident record, auto mode, Search

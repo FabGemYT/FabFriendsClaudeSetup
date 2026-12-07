@@ -80,6 +80,16 @@ through the Supabase MCP. Local stack when needed: `supabase init`, `supabase st
 user merges to main. Never run `vercel --prod` (deny-listed by design). Skill:
 `deploy-to-vercel`.
 
+**Costs (Vercel, learned on a live mobile app's Dec 2026 bill; `rules/vercel-cost.md`):**
+- **The bill:** `node --env-file=~/.claude/.env.local ~/.claude/bin/vercel-bill.mjs [project]`
+  gives the daily cost per project and flags spikes.
+- **Who is calling:** only the dashboard's Firewall > Traffic view shows user agents (24 hours).
+  The CLI's logs have none, and `--query "userAgent:..."` is silently ignored.
+- **Blocking a scraper:** firewall rules are `vercel firewall rules add|edit` plus
+  `vercel firewall publish`. They are free, and denied requests are not billed.
+- **At launch:** a site with real traffic gets the "Block Lightpanda scraper" deny rule.
+- **Before shipping thousands of pages:** price them (pages × KB × crawls × the region's $/GB).
+
 **MCPs to project-scope (2):** Supabase, Vercel. Supabase and Vercel are claude.ai
 account connectors; they ride your login. Keep them on for this project, off for project
 types that do not touch a backend or a deploy. shadcn components come through the shadcn
