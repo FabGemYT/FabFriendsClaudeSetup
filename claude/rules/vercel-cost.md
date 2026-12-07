@@ -83,12 +83,32 @@ There were two causes, and the order of the sections below is the order to check
   - a live mobile app had 256,223 sitemap pages at about 200 KB each, read daily by ChatGPT's search
     crawler (175k requests a day), GoogleOther, Bing, Amazon, ElevenLabs, Perplexity and others.
   - That came to 45 to 120 GB a day sent out of Mumbai.
-- **The region is a price:** `vercel.json` `"regions"` sets where functions and the ISR cache
-  live.
-  - Origin transfer: Mumbai (`bom1`) $0.25 per GB, Washington (`iad1`) $0.06.
-  - ISR writes: $4.40 against $4.00 per million.
-  - Keep functions next to the database, but write the price into the plan. Content pages can
-    move to a cheaper region later.
+- **The region is a price, and it is chosen once:** `vercel.json` `"regions"` sets where
+  functions and the ISR cache live.
+  - Origin transfer per GB (Vercel's regional pages, Sep 2026):
+
+    | Region | Origin transfer per GB | ISR writes per million |
+    |---|---|---|
+    | Washington `iad1` | $0.06 | $4.00 |
+    | Paris, London | $0.06 | $4.80 |
+    | Frankfurt | $0.06 | $5.20 |
+    | Mumbai `bom1` | $0.25 | $4.40 |
+    | Singapore | $0.27 | $5.20 |
+
+  - Database round trips from Mumbai (AWS, p50, cloudping): Washington about 190 ms, Paris
+    107, London 113, Frankfurt 127, Singapore 65, UAE 27.
+  - **Content pages cannot simply move later.**
+    - Next.js on Vercel honours a per-page `preferredRegion` only on edge-runtime pages (Next 16
+      docs), and pages that read a database run on Node.
+    - The ISR cache follows the project's default region (Vercel docs).
+    - Moving content pages therefore means moving the whole project's home and pinning every
+      database-heavy route back. That pinning is undocumented for Next.js routes, and if one pin
+      silently fails, the chat runs far from its database.
+    - a live mobile app (Dec 2026) put this off until its bill proves the move is worth about $100 a
+      month. If it is, test it on a preview first, with response headers showing which region
+      answered.
+  - **So decide at the start.** A site whose bill is mostly crawler traffic is cheapest with its
+    database and functions together in `iad1`. Keep functions next to the database either way.
 - **More pages bring more crawlers.** IndexNow and big sitemaps work; budget for it.
 
 ## 3. Never pass a big object from a server component to a client component
