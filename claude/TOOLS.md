@@ -83,11 +83,16 @@ user merges to main. Never run `vercel --prod` (deny-listed by design). Skill:
 **Costs (Vercel, learned on a live mobile app's Dec 2026 bill; `rules/vercel-cost.md`):**
 - **The bill:** `node --env-file=~/.claude/.env.local ~/.claude/bin/vercel-bill.mjs [project]`
   gives the daily cost per project and flags spikes.
-- **Who is calling:** only the dashboard's Firewall > Traffic view shows user agents (24 hours).
-  The CLI's logs have none, and `--query "userAgent:..."` is silently ignored. Off main,
+- **Who is calling:** Firewall > Traffic, or `npx vercel@68.9.0 firewall traffic list --since 6h
+  --action allow --dimension asn --dimension user-agent --json` (`--asn` takes the name). The
+  CLI's logs have no user agents, and `--query "userAgent:..."` is silently ignored. Off main,
   `vercel logs` needs `--no-branch`, or it shows only the current branch's logs.
-- **Blocking a scraper:** firewall rules are `vercel firewall rules add|edit` plus
-  `vercel firewall publish`. They are free, and denied requests are not billed.
+- **Blocking a scraper:** firewall rules are free, and denied requests are not billed. The REST
+  `PATCH /v1/security/firewall/config` (`rules.insert|update|remove`) is live at once; the CLI's
+  `firewall rules add|edit` needs `firewall publish`. A scraper posing as Chrome is blocked by
+  its network (`geo_as_number`), never by country.
+- **The watchdog** (`.github/workflows/vercel-watchdog.yml`, every 6 hours) blocks a clear
+  scraper on any project by itself and emails the owner; `rules/vercel-cost.md` section 6.
 - **At launch:** a site with real traffic gets the "Block Lightpanda scraper" deny rule.
 - **Before shipping thousands of pages:** price them (pages × KB × crawls × the region's $/GB).
 

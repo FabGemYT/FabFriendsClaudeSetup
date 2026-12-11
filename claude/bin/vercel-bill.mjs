@@ -20,8 +20,9 @@ if (!process.env.VERCEL_TOKEN) {
   process.exit(1);
 }
 
-// Whole UTC days: the API cuts its days from the start time it is given, so a start at 03:50
-// shifts every day by four hours (measured 7 Dec 2026).
+// The API returns whole Pacific days (08:00 to 08:00 UTC in winter), labelled by their date,
+// whatever start time it is given, and only days that ended before `to` (measured 11 Dec
+// 2026), so the newest day shown is the last one that has finished.
 const today = new Date(new Date().toISOString().slice(0, 10) + "T00:00:00Z");
 const to = new Date(today.getTime() + 86400000);
 const from = new Date(today.getTime() - (days + 14) * 86400000);

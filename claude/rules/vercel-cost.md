@@ -1,5 +1,5 @@
 ---
-description: What a $1,000 Vercel bill taught (a live mobile app, 18 Nov to 7 Dec 2026). A scraper made 94% of all requests, and 256,000 translated pages twice their needed weight were rebuilt daily from the priciest region. Check user agents first, block scrapers for free, never block search crawlers, price a page set before shipping it, keep big objects out of client props, refresh static page sets monthly, and watch the bill. Loads when Vercel config, layouts, translations or sitemaps are touched.
+description: What a $1,000 Vercel bill taught (a live mobile app, 18 Nov to 7 Dec 2026), and the watchdog that now guards every project. A scraper made 94% of all requests, and 256,000 translated pages twice their needed weight were rebuilt daily from the priciest region. Check user agents first, block scrapers for free, never block search crawlers, price a page set before shipping it, keep big objects out of client props, refresh static page sets monthly, and watch the bill. Loads when Vercel config, layouts, translations or sitemaps are touched.
 paths:
   - "**/vercel.json"
   - "**/next.config.*"
@@ -22,11 +22,19 @@ There were two causes, and the order of the sections below is the order to check
 
 ## 1. When requests jump, find out who is calling before changing anything
 
-- **Where the user agents are:** only the dashboard's **Firewall > Traffic** view shows them,
-  for the last 24 hours. It lists Top User Agents, Top JA4 digests, Top AS names and Top
-  paths, and needs no paid add-on (Observability Plus is off by the owner's choice).
-  - Filter by URL: `/<team>/<project>/firewall/traffic?filters=clientUserAgent+eq+'<UA, URL-encoded>'`.
-  - Filter by rule: `wafRuleId+eq+'<rule id>'`.
+- **Where the user agents are:** the dashboard's **Firewall > Traffic** view, and since CLI 68.9
+  the same data in a terminal, with no paid add-on (Observability Plus is off by the owner's choice):
+
+      npx vercel@68.9.0 firewall traffic list --project <p> --since 6h --action allow \
+        --dimension asn --dimension user-agent --dimension bot --limit 10 --json
+
+  - `--action allow` matters: without it the counts include requests already denied or logged.
+  - `--asn` takes the network's NAME as the rows print it ("Alibaba (US) Technology Co.,
+    Ltd."), not its number; a number silently matches nothing.
+  - `--dimension bot` lists only VERIFIED bots (Googlebot, OAI-SearchBot ...). Check it is
+    empty for a network before blocking that network.
+  - Dashboard filters by URL: `/<team>/<project>/firewall/traffic?filters=clientUserAgent+eq+'<UA, URL-encoded>'`,
+    or by rule: `wafRuleId+eq+'<rule id>'`.
 - **What does not show them:**
   - `vercel logs --json` has no user-agent field.
   - `vercel logs --query "userAgent:X"` silently ignores the field and returns the newest
@@ -63,6 +71,27 @@ There were two causes, and the order of the sections below is the order to check
     tested afterwards: scraper 403, browser and Googlebot 200.
   - The rule belongs in a new site's launch checklist: free, and Lightpanda has no legitimate
     reason to read the owner's sites.
+  - **REST rule changes are live at once, with no publish step:** `rules.insert`,
+    `rules.update` (`"id":"<rule id>"`, the whole rule as `value`) and `rules.remove`
+    (`"value":null`), each proven on 11 Dec 2026. Two traps: a description over 256 characters
+    fails with a misleading 400 "`action` should be equal to constant", and `mitigate` wants
+    `rateLimit`, `redirect` and `actionDuration` present as `null`. The CLI's `firewall rules
+    update` instead stages a draft that `firewall publish --confirm-name <project>
+    --effects-digest <digest the first publish prints>` makes live.
+- **The second scraper looked exactly like Chrome (Dec 2026).** Two days after Lightpanda was
+  blocked, headless Chrome on Alibaba Cloud's Singapore network (AS45102) made 1.5M requests a
+  day, 60% of the site's: the plain current Windows Chrome user agent and real Chrome's TLS
+  print, so neither could be blocked without hitting people. Vercel's bot detection did not
+  count it as a bot, so Bot Protection would not have stopped it.
+  - **Block such a scraper by its network:** `{"type":"geo_as_number","op":"eq","value":"45102"}`,
+    after checking the network sent no verified bot (`--dimension bot --asn "<name>"`) and that
+    people do not browse from it (a data-centre network, not a home or phone one). Once denied
+    it nearly gave up: about 1,300 requests in the next two hours, against 12,700 every 15
+    minutes while it was only watched.
+  - A "verified bots excepted" condition (`bot_status`) is refused with a 402 without the paid
+    Priority add-on; the network check above is the free substitute.
+  - Never block a whole country: people in China browse from China Telecom, Unicom and Mobile;
+    the scrapers were on cloud networks (Alibaba 45102, Tencent 45090, Huawei 55990).
 - **Never block search or AI-search crawlers** (Googlebot, bingbot, OAI-SearchBot,
   PerplexityBot, Claude-SearchBot): they are the reach the owner wants. Make their reads cheap instead
   (sections 2 to 4). Blocking a crawler is a last resort, only if it is shown to be the only way.
@@ -110,6 +139,12 @@ There were two causes, and the order of the sections below is the order to check
   - **So decide at the start.** A site whose bill is mostly crawler traffic is cheapest with its
     database and functions together in `iad1`. Keep functions next to the database either way.
 - **More pages bring more crawlers.** IndexNow and big sitemaps work; budget for it.
+- **A long list of links fetches every page it lists.** Next.js prefetches each `<Link>` as it
+  scrolls into view: one hadith book page, scrolled to the end, fetched 113 page payloads
+  (626 KB) nobody opened, and every crawler that runs the page's script does the same, each
+  fetch a billed request. Fetch on intent instead, Next 16's own pattern: `prefetch={intent ?
+  null : false}`, with `intent` set on mouse enter, touch start and focus (in the App Router,
+  `prefetch={false}` stops hover prefetching too).
 
 ## 3. Never pass a big object from a server component to a client component
 
@@ -164,9 +199,53 @@ There were two causes, and the order of the sections below is the order to check
     $797 depending on the window.
   - Use the API, and `bin/vercel-bill.mjs`, for daily trends and spikes; use the Usage tab for
     what the invoice says.
+  - **The API's days are Pacific days** (08:00 to 08:00 UTC in winter, 07:00 in summer),
+    labelled by their date, whatever start time you give it, and it returns only days that
+    have ended before `to` (measured 11 Dec 2026). A window ending at UTC midnight therefore
+    leaves out the newest day; judge the newest day the response holds.
 - **An alert is the owner's:** Spend Management (team Settings > Billing) can email the owner at a threshold.
   Money settings are the owner's; recommend it once, never change it.
   - A budget emails at 50%, 75% and 100%.
   - It counts on-demand charges after the plan's $20 included credit.
   - A budget set after a spike trips on spend that already happened. The owner's $300 budget, set
     7 Dec, stood at $239.88 that day.
+
+## 6. The watchdog: the next scraper is caught within hours
+
+Lightpanda ran three weeks unnoticed; the Alibaba scraper ran two days and Vercel's bot score
+missed it. Since 11 Dec 2026 a GitHub Action in this repo, `.github/workflows/vercel-watchdog.yml`
+running `scheduled/vercel-watchdog/run.mjs`, watches every project on the team. Approved by
+The owner as the second exception to "nothing scheduled".
+
+- **Every 6 hours** (00:17, 06:17, 12:17, 18:17 UTC) it reads each project's last 6 hours of
+  allowed requests and blocks by itself only what is clearly a robot, over the bar of a
+  quarter of the site's requests and 25,000 in 6 hours:
+  - **a data-centre network** on its list (Alibaba, Tencent, Huawei, AWS, DigitalOcean,
+    Hetzner, OVH, Linode, Vultr, Oracle, Contabo, Scaleway, Leaseweb, M247, Datacamp), with at
+    least 80% of its requests posing as a browser and not one from a verified bot;
+  - **a bare program name** ("Lightpanda/1.0": no platform, so not an app or a browser) that
+    is not a crawler, an HTTP library or a word from one of the owner's project names.
+- **How it blocks:** a watch-only (`log`) rule first; after 10 minutes it checks that what
+  matched is still the target and has no verified bot, then switches the rule to deny, or
+  removes it again. At most 3 blocks a run. Each block emails the owner what, how much, and how to
+  undo it.
+- **Never blocked:** Google (also Google Cloud, where its fetchers and agents run), Microsoft
+  (Bing, OpenAI), Meta, Apple, and the networks of Apple's private relay (Cloudflare, Akamai,
+  Fastly); declared crawlers; home and phone networks. A scraper hiding behind home connections
+  with a browser's user agent is reported, never blocked.
+- **The daily email** (00:17 UTC run, only when there is something): what is over the bar but
+  not clearly a robot, any project whose newest billing day was at least double its 14-day
+  median and at least $3 (with the top networks and user agents behind it), and anything it
+  could not read. Run on the real history, it flags 18 Nov ($10.19 against $0.77) and
+  19 Nov ($33.89), the first two days of the Lightpanda bill.
+- **Undo:** switch the rule off in Firewall > Rules (or `rules.update` with `"active":false`).
+  A rule that names a network or program, on or off, is never touched again: an undo stays
+  undone. Delete the rule only to let the watchdog judge that traffic afresh.
+- **Test it without changing anything:** `node scheduled/vercel-watchdog/run.mjs --dry-run
+  --digest` (env: `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_TEAM_SLUG`, and `VERCEL_CLI_JS`,
+  the path to an installed `vercel@68.9.0`'s `dist/vc.js`). Knobs for a real block test:
+  `--only=<project> --only-ua="<made-up>/1.0" --watch-minutes=3 --tag="[test] "`, and
+  `--day=YYYY-MM-DD` judges a past bill. A pull request that touches it runs the dry run.
+- **The CLI runs without a shell**, because user agents are written by whoever sends the
+  requests; a rule is only ever made from a token matching a strict pattern.
+- **Cost:** about 2 minutes of GitHub Actions a run, ~240 of the free 2,000 a month.
