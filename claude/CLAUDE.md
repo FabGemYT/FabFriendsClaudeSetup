@@ -261,6 +261,12 @@ If a hook or deny rule blocks something, stop and ask. Never route around it. `c
 and Cloud Routines skip all of these; never run anything touching main, prod, or store
 publishing through them.
 
+**Scratch scripts and deletes.** Write a throwaway script with the Write tool, run it with a
+plain command, and delete it in a short command of its own, by exact file name: never through a
+variable, a glob, or a heredoc in the same command. Claude Code's built-in delete check cannot
+read those, so it stops for a person; the phone app cannot answer that prompt, and an unanswered
+one is refused when its timer runs out.
+
 ## Delegation to subagents
 Default: do the work in this session. Use a subagent only when a side task would flood context
 with output you will not reference again, and state the exact return shape you need. Never
@@ -313,6 +319,13 @@ anything public. Say so once and fix it.
 Checkpoints/rewind (Esc twice) is the safety net, so take bold edits and roll back if one goes
 wrong. Cloud Routines and `claude --bare` BYPASS the guardrails. `/goal` drives one task to a
 verifiable finish; `/loop` polls; `/verify` runs the app and checks it like a user before a PR.
+
+**Other models: `claude-alt`.** `claude-alt server [model]` opens this same setup on a Hugging Face
+model on your own Runpod GPU (it needs `RUNPOD_API_KEY` in `~/.claude/.env.local`); the server is
+deleted when the session ends and stops by itself if the launcher dies. From a normal session,
+`claude-alt ask server "<question>"` returns one read-only answer and `claude-alt delegate server
+"<task>"` has that model work on a git worktree for review. Those sessions have no Remote Control
+and no auto mode, and everything they read goes to that provider. Never reach them with `/model`.
 
 ## Lessons that load on demand (read before the work, not after the bug)
 Each file is dated and measured on real products, and loads by itself when its files are

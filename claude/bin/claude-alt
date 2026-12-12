@@ -1,0 +1,10 @@
+#!/bin/bash
+# claude-alt -- this same harness on another model (Git Bash, macOS, Linux).
+#
+# All the logic is in claude-alt.py beside this file: run `claude-alt --help`, and read
+# hq/CLAUDE_ALT_PLAN.md for why it is built this way. Twin: claude-alt.cmd (PowerShell/cmd).
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if command -v py >/dev/null 2>&1; then
+  exec py -3 "$DIR/claude-alt.py" "$@"
+fi
+exec python3 "$DIR/claude-alt.py" "$@"

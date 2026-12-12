@@ -912,6 +912,58 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   | --- | --- | --- | --- |
   | `claude` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | everything, 99% of the time |
   | `claude-chrome` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | same, with the browser bridge on |
+  | `claude-alt server [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default the video's Qwen 3.8 27B uncensored (Q6_K) | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
+
+  **`claude-alt` (2026-12-12, the owner's decision; plan, sources and status in `hq/CLAUDE_ALT_PLAN.md`).**
+  Other models inside this same harness, not through OpenRouter (The owner's call). Routes: `server` now;
+  `kimi` (Kimi Code membership) and `deepseek` (pay per use) are added one at a time after their
+  accounts exist. Uses: drive (`claude-alt server`), `ask` (one read-only answer; run it from a
+  normal session, so it works from the owner's phone), `delegate` (a git worktree under
+  `.claude/worktrees/`, commits, never pushes; Opus reviews it). Measured on 2.1.346 against a fake
+  server before it was written, and each point is pinned in `bin/test-claude-alt.py`:
+  - `ENABLE_TOOL_SEARCH` goes in as `"false"` through `--settings` (flag settings beat user
+    settings). `""` no longer suffices: it still sends a `DeferredToolPlaceholder` tool with
+    `defer_loading`, the field that killed the August lane.
+  - `--fallback-model` is the route's own model. `--permission-mode manual`: auto mode stays ON
+    with a non-Claude model and sends its classifier calls to that model (10 calls, then "could not
+    evaluate this action", a block). Headless uses add `--permission-prompts none`, so only what the
+    allow list permits runs; `ask` also gets `--tools Read,Grep,Glob,WebFetch --strict-mcp-config`
+    because Edit and Write are on the allow list.
+  - A 127.0.0.1 relay folds Claude Code's mid-conversation `role:"system"` messages into the
+    neighbouring user turn as `<system-reminder>` blocks. llama.cpp passes roles through unchanged
+    and Qwen 3.x templates raise "System message must be at the beginning." on them.
+  - Only the route's token is sent (`ANTHROPIC_AUTH_TOKEN`, Bearer; llama.cpp also takes
+    `X-Api-Key`). The claude.ai login stays saved and unused ("claude.ai connectors are disabled
+    because ... another auth source is set"). Remote Control is off on any non-Anthropic base URL.
+  - If `/model` changed the saved default during a lane, the launcher puts it back on exit.
+    Reading `.env*`, `~/.claude/.env.local` and `~/.claude/secrets/**` is denied in lanes:
+    everything a lane reads goes to that provider.
+  - Server money: one pod per session, deleted on exit; Runpod's `stopAt` lease (20 minutes,
+    renewed every 4) stops it by itself if the launcher dies or Windows restarts; closing the
+    window deletes it first; leftovers are deleted at the next start; `claude-alt server-stop`
+    deletes them all. Cheapest in-stock NVIDIA card that fits, $1.50/hour ceiling unless
+    `--max-price`, price printed before anything starts and the cost after. Image
+    `ghcr.io/ggml-org/llama.cpp:server-cuda` (needs CUDA 12.8 hosts), locked with a per-session
+    `--api-key`, reached at `https://<pod>-8080.proxy.runpod.net`; Cloudflare there closes a
+    request that sends nothing for 100 seconds.
+  - Measured live on 2026-12-12 (6 launches, about $0.30 in all, every pod deleted): a working
+    machine is ready in 1.1 to 1.5 minutes when it already holds the image, about 10 when it must
+    pull the ~5 GB image first; the 22.4 GB model downloads from Hugging Face in under a minute.
+    `ask` answered correctly (13.8k tokens in, 205 out, $0.02 for the launch); `delegate` fixed a
+    bug and committed it on its worktree branch in 5 turns, and its one try to run Python was
+    refused, as designed. Three faults found and fixed that day: a community host whose GPU was
+    "busy or unavailable" crash-looped while reading RUNNING (now: restarts NEVER, failover to the
+    next card, and that card type goes last for six hours); Runpod's Cloudflare answered Python's
+    default User-Agent with 403 "error code: 1010", so a ready server looked like it was still
+    downloading (now a named User-Agent, and the fake refuses Python's); `-hf` also loaded the
+    vision add-on (now `--no-mmproj`). Lease proven: a launcher killed at 06:45:00 left its pod
+    running until Runpod stopped it at 06:48:04, 20 seconds after its 3-minute test stop time.
+  - Phone (`--no-phone` skips it): `telegram@claude-plugins-official` is installed but DISABLED in
+    settings.json, because enabled it connects in every session and each new one takes the bot from
+    the last (its server.ts kills the previous poller). The lane enables it for itself through
+    `--settings` and adds `--channels`. Bot: the June Hermes bot (@FabMesBot), token in
+    `~/.claude/channels/telegram/.env`, `access.json` allowlist = the owner's Telegram id only. Approve a
+    prompt from Telegram with `yes <code>`.
 
   **The OpenRouter lane (`claude-or`) was DROPPED on 2026-08-05, deliberately. Do not rebuild it
   without re-reading this paragraph and hq log Session 21.** It worked for plain completions but
@@ -1176,6 +1228,19 @@ HEAD (no body flag, or `-G`, or `-X GET`); anything else, httpie included, is ju
 Pinned by 8 new block cases (a body alone, `-sSX POST`, `-XPOST`, `--json`, `-sd`, `?target=`
 with POST, wget `--post-data`, httpie POST) and 5 new allow cases in `test-command-guards.py`,
 plus the exact command in `test-routine-work.py`.
+
+**2026-12-12 -- the "answer in your terminal" prompts were Claude Code's own delete check, not
+ours.** The owner kept running to the laptop to tap Yes on a prompt with a timer. Measured across 18
+session files, 1 to 11 December: about 7,600 actions went through with no prompt; exactly 11
+prompts came from the built-in `dangerousRemoval` check (transcript field
+`permissionDecision.circuitBreaker`); 5 were approved by the owner, 6 timed out. That check asks a
+person even in auto and bypass mode, the phone shows only "Answer the prompt in the terminal to
+continue" for it, and an unanswered one is refused with "the permission prompt timed out" and an
+instruction not to work around it: nothing is deleted. Every one came from the same habit: a
+throwaway script written inline (`cat > x <<'EOF' ...`, with `${...}` inside) and often
+`rm -f` of it in the same command. Decision (The owner's yes, 12 Dec): no setting is turned off; the
+CLAUDE.md rule "Scratch scripts and deletes" removes the pattern instead (Write tool, a plain run,
+delete by exact name in its own command).
 
 ## Auto mode, and what actually causes friction (measured 2026-08-16)
 

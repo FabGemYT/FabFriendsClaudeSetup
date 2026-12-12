@@ -1,0 +1,974 @@
+#!/usr/bin/env python3
+"""claude-alt: open this same Claude Code harness on another model.
+
+Same CLAUDE.md, rules, skills, memory, hooks and guards; only the model behind the session
+changes. The plan and its reasons are in ~/.claude/hq/CLAUDE_ALT_PLAN.md.
+
+ROUTES
+  server [MODEL]   your own GPU server on Runpod, running a Hugging Face model with llama.cpp.
+                   Created when you start, deleted when you finish, and it stops itself if this
+                   launcher dies (Runpod's stop timer, pushed forward while you work).
+
+USES
+  claude-alt server [MODEL] [-- claude args]   drive a full session in this terminal
+  claude-alt ask ROUTE "question"              one answer; it can read files, never change them
+  claude-alt delegate ROUTE "task"             works on a new git worktree, commits, never pushes
+  claude-alt models                            the server models you can name
+  claude-alt server-status                     any running server, its price, its stop time
+  claude-alt server-stop                       delete every claude-alt server now
+
+MODEL is a name from `claude-alt models`, or any Hugging Face GGUF as hf:<user>/<repo>:<quant>.
+
+What these sessions do not have (Anthropic's rules, nothing here can change them): Remote
+Control (it only works on Anthropic's own servers) and auto mode (its safety check would run
+on the other model, so these sessions use Manual: prompts come to this terminal).
+Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, no money).
+"""
+import argparse
+import datetime as dt
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HOME = Path(os.environ.get("CLAUDE_ALT_HOME") or Path.home())
+CLAUDE_DIR = HOME / ".claude"
+STATE = CLAUDE_DIR / "state" / "claude-alt"
+ENV_FILE = CLAUDE_DIR / ".env.local"
+SETTINGS = CLAUDE_DIR / "settings.json"
+
+RUNPOD_API = os.environ.get("CLAUDE_ALT_RUNPOD_API", "https://api.runpod.io/v2")
+HF_API = os.environ.get("CLAUDE_ALT_HF_API", "https://huggingface.co/api")
+# Runpod's HTTPS address for a pod's port; the tests point this at a local fake.
+PROXY_URL = os.environ.get("CLAUDE_ALT_PROXY_URL", "https://{pod}-{port}.proxy.runpod.net")
+IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda"   # CUDA 12.8 build, so hosts need CUDA >= 12.8
+MIN_CUDA = "12.8"
+PORT = 8080
+POD_PREFIX = "claude-alt-"
+LEASE_MIN = int(os.environ.get("CLAUDE_ALT_LEASE_MIN", "20"))        # pod stops itself this long after the last renewal
+RENEW_SEC = int(os.environ.get("CLAUDE_ALT_RENEW_SEC", "240"))       # renew every 4 minutes
+READY_TIMEOUT_SEC = int(os.environ.get("CLAUDE_ALT_READY_TIMEOUT", "1200"))
+POLL_SEC = float(os.environ.get("CLAUDE_ALT_POLL_SEC", "5"))
+DEFAULT_MAX_PRICE = 1.50   # $/hour; anything dearer needs --max-price, so a busy market never surprises you
+
+# Server models. ctx is the context the server allocates; VRAM sums: weights + KV cache (q8_0) + ~2 GB.
+# Qwen 3.8 27B has 16 full-attention layers of 64 (the rest are linear), so its KV cache is small:
+# about 34 KB per token at q8_0, 4.3 GiB for 128k tokens.
+SERVER_MODELS = {
+    "qwen38": {
+        "hf": "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF:Q6_K",
+        "about": "Qwen 3.8 27B uncensored, the exact copy from the video (Q6_K, 22.4 GB)",
+        "min_vram": 32, "ctx": 131072,
+        "extra": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
+    },
+    "qwen38-small": {
+        "hf": "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF:Q4_K_M",
+        "about": "the same model, smaller copy (Q4_K_M, 16.8 GB): fits a 24 GB card, about half the price",
+        "min_vram": 24, "ctx": 131072,
+        "extra": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
+    },
+    # Picked from Hugging Face on 12 Dec 2026 (most downloaded and liked recent uncensored GGUFs,
+    # official base model, GGUF files only). Qwen 4 keeps a cache on 10 of 40 layers: ~1.4 GB at 128k.
+    "qwen4": {
+        "hf": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
+        "about": "Qwen 4 35B-A3B uncensored by AtomicChat, the newest Qwen and the most downloaded uncensored model (Q4_K_M, 38.6 GB)",
+        "min_vram": 48, "ctx": 131072, "extra": [],
+    },
+    "qwen38-huihui": {
+        "hf": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q6_K",
+        "about": "Qwen 3.8 27B abliterated by huihui-ai, the best-known abliteration publisher (Q6_K, 22.4 GB)",
+        "min_vram": 32, "ctx": 131072, "extra": [],
+    },
+}
+DEFAULT_SERVER_MODEL = "qwen38"
+
+# Phone control for driven sessions: Anthropic's own Telegram channel plugin. It is installed but
+# DISABLED in settings.json, because once enabled it connects in every session and each new one
+# takes the bot from the last; claude-alt switches it on for its own session only.
+PHONE_PLUGIN = "telegram@claude-plugins-official"
+TELEGRAM_ENV = CLAUDE_DIR / "channels" / "telegram" / ".env"
+
+SECRET_READ_DENY = ["Read(**/.env*)", "Read(~/.claude/.env.local)", "Read(~/.claude/secrets/**)",
+                    "Read(**/*.pem)", "Read(**/*.key)", "Read(**/.credentials*)"]
+
+
+# --------------------------------------------------------------------------- small helpers
+
+def say(msg):
+    print(f"claude-alt: {msg}", flush=True)
+
+
+def log(event, **kw):
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with open(STATE / "log.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"t": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                                "event": event, **kw}) + "\n")
+    except OSError:
+        pass
+
+
+def iso_in(minutes):
+    t = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=minutes)
+    return t.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def read_env_key(name):
+    """A key from the process env, else from ~/.claude/.env.local. Never printed."""
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return None
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    if os.name == "nt":
+        import ctypes
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def resolve_claude():
+    """The real Claude Code binary (on Windows the npm shim is a .cmd; run the .exe behind it)."""
+    found = shutil.which("claude")
+    if os.name == "nt":
+        candidates = []
+        if found:
+            candidates.append(Path(found).parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe")
+        candidates.append(HOME / ".local" / "bin" / "claude.exe")
+        for c in candidates:
+            if c.exists():
+                return str(c)
+    if not found:
+        sys.exit("claude-alt: the claude command was not found on PATH")
+    return found
+
+
+# --------------------------------------------------------------------------- the saved model
+
+def saved_model():
+    try:
+        return json.loads(SETTINGS.read_text(encoding="utf-8")).get("model")
+    except (OSError, ValueError):
+        return None
+
+
+def restore_saved_model(before):
+    """`/model` inside a lane writes the GLOBAL default. Put the owner's value back."""
+    after = saved_model()
+    if before is None or after == before:
+        return False
+    text = SETTINGS.read_text(encoding="utf-8")
+    pattern = re.compile(r'^(\s*"model"\s*:\s*)"' + re.escape(after or "") + r'"', re.M)
+    if after is None or len(pattern.findall(text)) != 1:
+        say(f"your saved model changed during this session ({after!r}); it was {before!r}. "
+            "Put it back with /model in a normal session.")
+        return False
+    SETTINGS.write_text(pattern.sub(lambda m: m.group(1) + json.dumps(before), text, count=1), encoding="utf-8")
+    say(f"/model changed your saved default to {after}; put it back to {before}.")
+    log("model_restored", was=after, now=before)
+    return True
+
+
+# --------------------------------------------------------------------------- Runpod
+
+class Runpod:
+    def __init__(self, key):
+        self.key = key
+
+    def call(self, method, path, body=None, ok404=False):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(RUNPOD_API + path, data=data, method=method,
+                                     headers={"Authorization": f"Bearer {self.key}",
+                                              "Content-Type": "application/json",
+                                              "User-Agent": "claude-alt"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read()
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as e:
+            if ok404 and e.code == 404:
+                return None
+            detail = e.read().decode("utf-8", "replace")[:400]
+            raise RuntimeError(f"Runpod {method} {path} -> {e.code}: {detail}") from None
+
+    def gpus(self, cloud):
+        q = f"/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}&minCudaVersion={MIN_CUDA}"
+        res = self.call("GET", q)
+        return res.get("gpus", res if isinstance(res, list) else [])
+
+    def pods(self):
+        res = self.call("GET", "/pods")
+        items = res.get("pods", res if isinstance(res, list) else [])
+        return [p for p in items if str(p.get("name", "")).startswith(POD_PREFIX)]
+
+    def pod(self, pod_id):
+        return self.call("GET", f"/pods/{pod_id}", ok404=True)
+
+    def create(self, body):
+        return self.call("POST", "/pods", body)
+
+    def renew(self, pod_id):
+        return self.call("PATCH", f"/pods/{pod_id}", {"stopAt": iso_in(LEASE_MIN)})
+
+    def delete(self, pod_id):
+        return self.call("DELETE", f"/pods/{pod_id}", ok404=True)
+
+
+FAILED_GPUS = STATE / "failed-gpus.json"
+FAILED_GPU_HOURS = 6
+
+
+def _failed_gpus():
+    try:
+        d = json.loads(FAILED_GPUS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: t for k, t in d.items() if time.time() - t < FAILED_GPU_HOURS * 3600}
+
+
+def record_failed_gpu(gpu):
+    """A card type whose machine just failed goes to the back of the queue for a few hours: the
+    same broken community host otherwise gets picked again (it did, twice, on 12 Dec)."""
+    d = _failed_gpus()
+    d[f"{gpu['id']}|{gpu['cloud']}"] = time.time()
+    STATE.mkdir(parents=True, exist_ok=True)
+    FAILED_GPUS.write_text(json.dumps(d), encoding="utf-8")
+
+
+def pick_gpus(rp, min_vram, max_price):
+    """Cheapest first: community cards, then secure ones, all at or under max_price. A card type
+    that failed in the last few hours goes last."""
+    out = []
+    for cloud in ("COMMUNITY", "SECURE"):
+        try:
+            items = rp.gpus(cloud)
+        except RuntimeError as e:
+            log("catalog_error", cloud=cloud, error=str(e)[:200])
+            continue
+        for g in items:
+            price = (g.get("price") or {}).get(cloud.lower())
+            avail = str(g.get("availability") or "").upper()
+            if (str(g.get("manufacturer") or "NVIDIA").upper() != "NVIDIA" or not price
+                    or (g.get("memory") or 0) < min_vram or avail in ("NONE", "UNAVAILABLE", "OUT_OF_STOCK")
+                    or not g.get(cloud.lower(), True)):
+                continue
+            out.append({"id": g["id"], "name": g.get("name") or g["id"], "memory": g.get("memory"),
+                        "price": float(price), "cloud": cloud})
+    failed = _failed_gpus()
+    out.sort(key=lambda x: (f"{x['id']}|{x['cloud']}" in failed, x["price"], x["cloud"] != "COMMUNITY"))
+    affordable = [g for g in out if g["price"] <= max_price]
+    return affordable, out
+
+
+VRAM_TIERS = (24, 32, 48, 80, 96, 141, 180)
+
+
+def hf_gguf_gb(hf):
+    """Size in GB of the GGUF file(s) a -hf spec would download (split files summed)."""
+    repo, _, quant = hf.partition(":")
+    quant = (quant or "Q4_K_M").lower()
+    url = f"{HF_API}/models/{repo}/tree/main?recursive=true"
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "claude-alt"}), timeout=30) as r:
+        files = json.load(r)
+    sizes = [f.get("size", 0) for f in files
+             if str(f.get("path", "")).lower().endswith(".gguf") and quant in str(f.get("path", "")).lower()
+             and "mmproj" not in str(f.get("path", "")).lower() and "draft" not in str(f.get("path", "")).lower()
+             and "nomtp" not in str(f.get("path", "")).lower()]
+    if not sizes:
+        raise RuntimeError(f"no {quant.upper()} GGUF file in {repo}")
+    return sum(sizes) / 1e9
+
+
+def model_spec(name):
+    if name.startswith("hf:"):
+        hf = name[3:]
+        try:
+            gb = hf_gguf_gb(hf)
+        except (RuntimeError, OSError, ValueError) as e:
+            sys.exit(f"claude-alt: could not size {hf} on Hugging Face ({e}). Check the name and quant.")
+        need = gb + 6  # weights + a 64k-token cache + working memory; a generous margin for unknown models
+        tier = next((t for t in VRAM_TIERS if t >= need), None)
+        if tier is None:
+            sys.exit(f"claude-alt: {hf} is {gb:.0f} GB, too big for one GPU here.")
+        return {"hf": hf, "about": f"Hugging Face {hf} ({gb:.1f} GB)", "min_vram": tier, "ctx": 65536,
+                "extra": []}, re.sub(r"[^a-z0-9.-]+", "-", hf.lower()).strip("-")[:40]
+    if name not in SERVER_MODELS:
+        sys.exit(f"claude-alt: unknown model {name!r}. Run `claude-alt models`, or use hf:<user>/<repo>:<quant>.")
+    return SERVER_MODELS[name], name
+
+
+def pod_body(alias, spec, gpu, api_key):
+    # --no-mmproj: -hf would also fetch and load the vision add-on, which a coding session never
+    # uses (the first real crash happened inside it).
+    args = ["-hf", spec["hf"], "--no-mmproj", "--alias", alias, "-c", str(spec["ctx"]), "-ngl", "99", "-fa", "on",
+            "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "-np", "2", "--kv-unified", "--jinja",
+            "--port", str(PORT), "--host", "0.0.0.0"] + list(spec.get("extra", []))
+    return {
+        "name": f"{POD_PREFIX}{alias}-{dt.datetime.now().strftime('%m%d-%H%M%S')}"[:60],
+        "image": IMAGE,
+        "cmd": args,
+        "env": {"LLAMA_API_KEY": api_key},
+        "ports": [f"{PORT}/http"],
+        "disk": 60,
+        "cloud": gpu["cloud"],
+        "gpu": {"id": gpu["id"], "count": 1, "minCudaVersion": MIN_CUDA},
+        "stopAt": iso_in(LEASE_MIN),
+        # A crash must stop the container, not loop it: a looping container looks RUNNING forever
+        # (measured 2026-12-12: a community host whose GPU was "busy or unavailable" restarted
+        # llama.cpp every few seconds for minutes). Stopped, it reads EXITED and we move on.
+        "restarts": {"policy": "NEVER"},
+    }
+
+
+MAX_MACHINES = 3   # machines tried per launch before giving up
+
+
+class Server:
+    """One Runpod pod running llama.cpp: created, leased, and deleted by this process.
+    A machine that fails while starting is deleted and the next card is tried."""
+
+    def __init__(self, rp, alias, spec, max_price, allow_reuse=False):
+        self.rp, self.alias, self.spec, self.max_price = rp, alias, spec, max_price
+        self.allow_reuse = allow_reuse   # only a quick `ask` may borrow another session's server
+        self.pod_id = None
+        self.url = None
+        self.key = secrets.token_urlsafe(32)
+        self.price = 0.0
+        self.started = None
+        self.first_started = None
+        self.spent = 0.0          # dollars on machines already deleted this launch
+        self._stop = threading.Event()
+        self._lease = None
+        self.reused = False
+
+    # -- lifecycle
+    def start(self):
+        clean_leftovers(self.rp)
+        reuse = find_live_server(self.alias) if self.allow_reuse else None
+        if reuse:
+            self.pod_id, self.url, self.key, self.price = reuse["pod"], reuse["url"], reuse["key"], reuse["price"]
+            self.reused = True
+            say(f"using the {self.alias} server another claude-alt session already has running.")
+            return
+        affordable, everything = pick_gpus(self.rp, self.spec["min_vram"], self.max_price)
+        if not affordable:
+            if everything:
+                cheapest = everything[0]
+                sys.exit(f"claude-alt: the cheapest card free right now is {cheapest['name']} at "
+                         f"${cheapest['price']:.2f}/hour, over your ${self.max_price:.2f} limit. Nothing was started. "
+                         f"Run again with --max-price {cheapest['price']:.2f} to accept it.")
+            sys.exit("claude-alt: Runpod has no suitable GPU free right now. Nothing was started; try again in a few minutes.")
+        deadline = time.time() + READY_TIMEOUT_SEC
+        last_error, machines = None, 0
+        for gpu in affordable[:8]:
+            if machines >= MAX_MACHINES or time.time() >= deadline:
+                break
+            try:
+                pod = self.rp.create(pod_body(self.alias, self.spec, gpu, self.key))
+            except RuntimeError as e:
+                last_error = str(e)
+                log("create_failed", gpu=gpu["id"], cloud=gpu["cloud"], error=last_error[:200])
+                continue
+            machines += 1
+            self.pod_id = pod.get("id")
+            self.price = float(pod.get("cost") or gpu["price"])
+            self.url = PROXY_URL.format(pod=self.pod_id, port=PORT)
+            self.started = time.time()
+            self.first_started = self.first_started or self.started
+            self._write_state()
+            log("pod_created", pod=self.pod_id, gpu=gpu["name"], cloud=gpu["cloud"], price=self.price, model=self.spec["hf"])
+            say(f"server starting on {gpu['name']} ({gpu['cloud'].lower()} cloud) at ${self.price:.2f}/hour; "
+                f"it stops itself {LEASE_MIN} min after this launcher stops renewing it.")
+            if self._lease is None:
+                self._lease = threading.Thread(target=self._renew_loop, daemon=True)
+                self._lease.start()
+            result = self._wait_ready(deadline)
+            if result == "ready":
+                return
+            if result == "gone":
+                record_failed_gpu(gpu)
+            self._delete_current(quiet=True)
+            if result == "timeout":
+                break
+            say("  that machine failed while starting (its GPU or host); deleted it, trying another card.")
+        self.stop()
+        sys.exit("claude-alt: no server could be made ready this time. Everything started has been deleted; "
+                 f"nothing is running.{' Last answer from Runpod: ' + last_error if last_error and not machines else ''}")
+
+    def _wait_ready(self, deadline):
+        say(f"loading {self.spec['about']}. A new machine downloads the model first; this takes a few minutes.")
+        last, uptime, resets = "", None, 0
+        while time.time() < deadline:
+            state, up = self._health()
+            if state == "ready":
+                mins = (time.time() - self.started) / 60
+                say(f"server ready after {mins:.1f} min.")
+                log("pod_ready", pod=self.pod_id, minutes=round(mins, 1))
+                return "ready"
+            if up is not None and uptime is not None and up < uptime:
+                resets += 1   # the container started over: a crash the restart policy did not stop
+            uptime = up if up is not None else uptime
+            if resets >= 2:
+                state = "gone"
+            if state != last:
+                say({"starting": "  the machine is starting...",
+                     "downloading": "  downloading the model from Hugging Face...",
+                     "loading": "  loading the model into the GPU...",
+                     "gone": "  the server stopped unexpectedly."}.get(state, f"  waiting ({state})..."))
+                last = state
+            if state == "gone":
+                log("pod_failed", pod=self.pod_id, resets=resets)
+                return "gone"
+            time.sleep(POLL_SEC)
+        say("  the server did not become ready in time.")
+        return "timeout"
+
+    def _health(self):
+        """(state, container uptime in seconds or None)."""
+        # A named User-Agent is required: Runpod's proxy (Cloudflare) answers Python's default
+        # "Python-urllib" with 403 "error code: 1010" (measured 2026-12-12), so a ready server
+        # looked like it was still downloading.
+        req = urllib.request.Request(self.url + "/health", headers={"Authorization": f"Bearer {self.key}",
+                                                                    "User-Agent": "claude-alt"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return ("ready" if r.status == 200 else "loading"), None
+        except urllib.error.HTTPError as e:
+            if e.code == 503:
+                return "loading", None
+        except (urllib.error.URLError, OSError, TimeoutError):
+            pass
+        try:
+            pod = self.rp.pod(self.pod_id)
+        except RuntimeError:
+            return "starting", None
+        if not pod or pod.get("status") in ("TERMINATED", "EXITED", "ERROR"):
+            return "gone", None
+        up = (pod.get("runtime") or {}).get("uptime")
+        # llama.cpp opens its port only after a -hf download finishes, so a running container
+        # with no answer yet is downloading.
+        return ("downloading" if pod.get("status") == "RUNNING" else "starting"), up
+
+    def _renew_loop(self):
+        while not self._stop.wait(RENEW_SEC):
+            pod_id = self.pod_id
+            if not pod_id or self.reused:
+                continue
+            try:
+                self.rp.renew(pod_id)
+                log("lease_renewed", pod=pod_id)
+            except RuntimeError as e:
+                log("lease_failed", pod=pod_id, error=str(e)[:200])
+
+    def _delete_current(self, quiet=False):
+        """Delete the current pod, confirm it, and add its cost to this launch's total."""
+        pod_id = self.pod_id
+        if not pod_id:
+            return
+        for attempt in range(3):
+            try:
+                self.rp.delete(pod_id)
+                pod = self.rp.pod(pod_id)
+                if not pod or pod.get("status") == "TERMINATED":
+                    break
+            except RuntimeError as e:
+                log("delete_failed", pod=pod_id, attempt=attempt, error=str(e)[:200])
+            time.sleep(2)
+        else:
+            say(f"WARNING: could not confirm server {pod_id} was deleted. Run `claude-alt server-stop`. "
+                f"It stops itself within {LEASE_MIN} minutes either way.")
+        mins = (time.time() - (self.started or time.time())) / 60
+        cost = self.price * mins / 60
+        self.spent += cost
+        log("pod_deleted", pod=pod_id, minutes=round(mins, 1), cost=round(cost, 3))
+        try:
+            (STATE / "servers" / f"{pod_id}.json").unlink()
+        except OSError:
+            pass
+        self.pod_id = None
+
+    def stop(self):
+        self._stop.set()
+        if self.reused:
+            return
+        had_any = self.first_started is not None
+        self._delete_current()
+        if had_any:
+            mins = (time.time() - self.first_started) / 60
+            say(f"server deleted. This launch: {mins:.0f} min, about ${self.spent:.2f}.")
+            self.first_started = None
+
+    def _write_state(self):
+        d = STATE / "servers"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{self.pod_id}.json").write_text(json.dumps({
+            "pod": self.pod_id, "pid": os.getpid(), "alias": self.alias, "url": self.url, "key": self.key,
+            "price": self.price, "started": self.started}), encoding="utf-8")
+
+
+def find_live_server(alias):
+    d = STATE / "servers"
+    for f in sorted(d.glob("*.json")) if d.exists() else []:
+        try:
+            s = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if s.get("alias") == alias and pid_alive(s.get("pid")) and s.get("pid") != os.getpid():
+            return s
+    return None
+
+
+def clean_leftovers(rp):
+    """Delete claude-alt pods whose launcher is gone (crash, restart, closed window)."""
+    live = set()
+    d = STATE / "servers"
+    for f in (d.glob("*.json") if d.exists() else []):
+        try:
+            s = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if pid_alive(s.get("pid")):
+            live.add(s.get("pod"))
+        else:
+            f.unlink(missing_ok=True)
+    for p in rp.pods():
+        if p.get("id") in live or p.get("status") == "TERMINATED":
+            continue
+        rp.delete(p["id"])
+        log("leftover_deleted", pod=p["id"], status=p.get("status"))
+        say(f"deleted a leftover server from an earlier session ({p.get('name')}, {p.get('status')}).")
+
+
+# --------------------------------------------------------------------------- the local relay
+
+def _blocks(content):
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}] if content else []
+    return [b for b in (content or []) if isinstance(b, dict)]
+
+
+def fold_system_messages(body):
+    """Claude Code sends role:"system" messages in the middle of a conversation (reminders, the
+    environment). Many open models' chat templates refuse that: Qwen 3.x raises "System message must
+    be at the beginning." Fold each one into the neighbouring user message as a <system-reminder>,
+    which is how Claude Code itself formats reminders for Claude. Tool results stay first in their
+    message, as the Messages API requires."""
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not any(isinstance(m, dict) and m.get("role") == "system" for m in msgs):
+        return body
+
+    def attach(msg, blocks, at_end):
+        content = _blocks(msg.get("content"))
+        if at_end:
+            return {**msg, "content": content + blocks}
+        i = 0
+        while i < len(content) and content[i].get("type") == "tool_result":
+            i += 1
+        return {**msg, "content": content[:i] + blocks + content[i:]}
+
+    out, pending = [], []
+    for m in msgs:
+        if isinstance(m, dict) and m.get("role") == "system":
+            text = "\n".join(b.get("text", "") for b in _blocks(m.get("content")) if b.get("type") == "text").strip()
+            if not text:
+                continue
+            block = {"type": "text", "text": f"<system-reminder>\n{text}\n</system-reminder>"}
+            if out and out[-1].get("role") == "user":
+                out[-1] = attach(out[-1], [block], at_end=True)
+            else:
+                pending.append(block)
+            continue
+        if pending and isinstance(m, dict) and m.get("role") == "user":
+            m, pending = attach(m, pending, at_end=False), []
+        out.append(m)
+    if pending:
+        if out and out[-1].get("role") == "user":
+            out[-1] = attach(out[-1], pending, at_end=True)
+        else:
+            out.append({"role": "user", "content": pending})
+    return {**body, "messages": out}
+
+
+class Relay:
+    """127.0.0.1 relay between Claude Code and the model server. Forwards every request and streams
+    every answer back unchanged, except that /v1/messages bodies get fold_system_messages()."""
+
+    def __init__(self, upstream):
+        u = urllib.parse.urlsplit(upstream.rstrip("/"))
+        self.scheme, self.netloc, self.prefix = u.scheme, u.netloc, u.path.rstrip("/")
+        relay = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.0"   # close after each answer: no length needed for a stream
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                relay.forward(self, None)
+
+            def do_POST(self):
+                n = int(self.headers.get("content-length") or 0)
+                relay.forward(self, self.rfile.read(n) if n else b"")
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def forward(self, h, data):
+        if data and h.path.split("?")[0].startswith("/v1/messages"):
+            try:
+                data = json.dumps(fold_system_messages(json.loads(data))).encode()
+            except ValueError:
+                pass
+        headers = {k: v for k, v in h.headers.items()
+                   if k.lower() not in ("host", "content-length", "connection", "accept-encoding")}
+        headers["Accept-Encoding"] = "identity"
+        if data is not None:
+            headers["Content-Length"] = str(len(data))
+        conn = (http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection)(self.netloc, timeout=900)
+        sent = False
+        try:
+            conn.request(h.command, self.prefix + h.path, body=data, headers=headers)
+            resp = conn.getresponse()
+            h.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                    h.send_header(k, v)
+            if "text/event-stream" not in (resp.getheader("content-type") or ""):
+                payload = resp.read()
+                h.send_header("Content-Length", str(len(payload)))
+                h.end_headers()
+                sent = True
+                h.wfile.write(payload)
+            else:
+                h.end_headers()
+                sent = True
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    h.wfile.write(line)
+                    h.wfile.flush()
+        except (OSError, http.client.HTTPException) as e:
+            log("relay_error", error=str(e)[:200])
+            if not sent:
+                try:
+                    msg = json.dumps({"type": "error", "error": {"type": "api_error",
+                                      "message": f"claude-alt relay could not reach the model server: {e}"}}).encode()
+                    h.send_response(502)
+                    h.send_header("content-type", "application/json")
+                    h.send_header("Content-Length", str(len(msg)))
+                    h.end_headers()
+                    h.wfile.write(msg)
+                except OSError:
+                    pass
+        finally:
+            conn.close()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+# --------------------------------------------------------------------------- launching Claude Code
+
+def lane_env(base_url, token, model, ctx, route):
+    env = dict(os.environ)
+    for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        env.pop(k, None)
+    env.update({
+        "ANTHROPIC_BASE_URL": base_url,
+        "ANTHROPIC_AUTH_TOKEN": token,
+        "ANTHROPIC_MODEL": model,
+        "ANTHROPIC_DEFAULT_FABLE_MODEL": model, "ANTHROPIC_DEFAULT_OPUS_MODEL": model,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": model, "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
+        "CLAUDE_CODE_SUBAGENT_MODEL": model,
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(ctx), "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx),
+        # Only the features third-party servers understand: no server-side context edits,
+        # no advisor, and no asking Anthropic's server to review actions.
+        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+        "CLAUDE_ALT_ROUTE": route,
+    })
+    return env
+
+
+def lane_args(model, about, provider, mode, phone=False):
+    overlay = {
+        # Deferred tools are Anthropic-only; the August lane died on exactly this (a 400 on the
+        # first tool call). "false" sends every tool normally (measured 2026-12-12 on 2.1.346).
+        "env": {"ENABLE_TOOL_SEARCH": "false"},
+        "permissions": {"deny": SECRET_READ_DENY},
+    }
+    if phone and mode == "drive":
+        overlay["enabledPlugins"] = {PHONE_PLUGIN: True}
+    if mode == "delegate":
+        overlay["worktree"] = {"baseRef": "head"}
+    notice = (f"This session runs on {about} through {provider}, not on Claude. Everything you read is sent to "
+              "that provider, so do not open .env files or other secret files, and never print a secret value: "
+              "refer to variables by name. Remote Control and auto mode are not available in this session; "
+              "permission prompts go to the terminal.")
+    if mode == "delegate":
+        notice += (" You are working alone in a separate git worktree on its own branch. Commit your work there "
+                   "with clear messages. Never push, never open a pull request, never touch the main checkout. "
+                   "End with a short summary of what you changed and what is left.")
+    if mode == "ask":
+        notice += " Answer the question directly. You may read files; do not change anything."
+    # auto mode would send its safety checks to this model (measured: 10 classifier calls,
+    # then a block), so these sessions use Manual.
+    args = ["--settings", json.dumps(overlay), "--fallback-model", model,
+            "--permission-mode", "manual", "--append-system-prompt", notice]
+    if phone and mode == "drive":
+        args += ["--channels", f"plugin:{PHONE_PLUGIN}"]
+    if mode in ("ask", "delegate"):
+        # Nobody is there to answer: anything the allow list does not already permit is refused.
+        args += ["--permission-prompts", "none", "--output-format", "json"]
+    if mode == "ask":
+        # Read-only by construction: Edit and Write are on the allow list, so take the tools away,
+        # and load no MCP servers (some of them are allowed to act too).
+        args += ["--tools", "Read,Grep,Glob,WebFetch", "--strict-mcp-config", "--no-session-persistence"]
+    return args
+
+
+def run_claude(argv, env, cwd=None, capture=False):
+    """Run Claude Code; Ctrl+C belongs to Claude Code, not to this launcher."""
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        if capture:
+            return subprocess.run(argv, env=env, cwd=cwd, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace")
+        return subprocess.run(argv, env=env, cwd=cwd)
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def guard_console_close(server):
+    """Closing the terminal window kills this launcher within seconds; delete the pod first."""
+    if os.name != "nt" or server is None:
+        return None
+    import ctypes
+    handler_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint)
+
+    def handler(event):
+        if event in (2, 5, 6):  # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+            try:
+                server.stop()
+            except Exception:  # noqa: BLE001  (the lease still stops it)
+                pass
+            return 1
+        return 0
+
+    h = handler_type(handler)
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(h, True)
+    return h  # keep a reference alive
+
+
+# --------------------------------------------------------------------------- commands
+
+def need_runpod():
+    key = read_env_key("RUNPOD_API_KEY")
+    if not key:
+        sys.exit("claude-alt: no RUNPOD_API_KEY yet (it goes in ~/.claude/.env.local). "
+                 "See hq/CLAUDE_ALT_PLAN.md, phase 2.")
+    return Runpod(key)
+
+
+def open_route(route, model_name, max_price, allow_reuse=False):
+    """What the route needs before Claude Code can start: (server, model spec, model alias)."""
+    if route != "server":
+        sys.exit(f"claude-alt: the {route!r} route is not set up yet. Routes today: server.")
+    spec, alias = model_spec(model_name or DEFAULT_SERVER_MODEL)
+    server = Server(need_runpod(), alias, spec, max_price, allow_reuse=allow_reuse)
+    return server, spec, alias
+
+
+def cmd_drive(ns, passthrough):
+    before = saved_model()
+    server, spec, alias = open_route("server", ns.model, ns.max_price)
+    keep = relay = None
+    try:
+        server.start()
+        keep = guard_console_close(server)
+        relay = Relay(server.url)
+        env = lane_env(relay.url, server.key, alias, spec["ctx"], "server")
+        phone = TELEGRAM_ENV.exists() and not ns.no_phone
+        argv = [resolve_claude()] + lane_args(alias, spec["about"], "your Runpod GPU server", "drive",
+                                              phone=phone) + passthrough
+        if phone:
+            say("phone: message your Telegram bot to talk to this session; approve a prompt there with "
+                "'yes <code>'. Only one claude-alt session holds the bot at a time.")
+        say("opening Claude Code on it. Exit Claude Code as usual; the server is deleted after.")
+        rc = run_claude(argv, env).returncode
+    finally:
+        if relay:
+            relay.close()
+        server.stop()
+        restore_saved_model(before)
+        del keep
+    return rc
+
+
+def cmd_ask(ns):
+    before = saved_model()
+    server, spec, alias = open_route(ns.route, ns.model, ns.max_price, allow_reuse=True)
+    relay = None
+    try:
+        server.start()
+        relay = Relay(server.url)
+        env = lane_env(relay.url, server.key, alias, spec["ctx"], ns.route)
+        argv = [resolve_claude(), "-p", ns.text] + lane_args(alias, spec["about"], "your Runpod GPU server", "ask")
+        r = run_claude(argv, env, capture=True)
+    finally:
+        if relay:
+            relay.close()
+        server.stop()
+        restore_saved_model(before)
+    return report(r, alias)
+
+
+def cmd_delegate(ns):
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True).stdout.strip()
+        base = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        sys.exit("claude-alt: delegate needs to run inside a git repository.")
+    name = f"alt-{ns.route}-{dt.datetime.now().strftime('%m%d-%H%M%S')}"
+    before = saved_model()
+    server, spec, alias = open_route(ns.route, ns.model, ns.max_price)
+    relay = None
+    try:
+        server.start()
+        relay = Relay(server.url)
+        env = lane_env(relay.url, server.key, alias, spec["ctx"], ns.route)
+        argv = [resolve_claude(), "-p", ns.text, "-w", name] + lane_args(alias, spec["about"], "your Runpod GPU server", "delegate")
+        r = run_claude(argv, env, cwd=top, capture=True)
+    finally:
+        if relay:
+            relay.close()
+        server.stop()
+        restore_saved_model(before)
+    rc = report(r, alias)
+    branch = f"worktree-{name}"
+    path = Path(top) / ".claude" / "worktrees" / name
+    log_out = subprocess.run(["git", "-C", top, "log", "--oneline", f"{base}..{branch}"], capture_output=True, text=True).stdout.strip()
+    stat = subprocess.run(["git", "-C", top, "diff", "--stat", f"{base}...{branch}"], capture_output=True, text=True).stdout.strip()
+    print(f"\nWORKTREE {path}\nBRANCH {branch} (from {base[:9]})")
+    print("COMMITS\n" + (log_out or "(none)"))
+    print("CHANGES\n" + (stat or "(none committed)"))
+    print("Review it, then keep it (merge the branch or open a PR from it) or drop it: "
+          f"git worktree remove --force {path} && git branch -D {branch}")
+    return rc
+
+
+def report(r, alias):
+    try:
+        d = json.loads(r.stdout)
+    except (ValueError, TypeError):
+        print(r.stdout or "", r.stderr[-2000:] if r.stderr else "", sep="\n")
+        return r.returncode or 1
+    print(d.get("result") or "(no answer)")
+    usage = d.get("usage") or {}
+    denied = d.get("permission_denials") or []
+    print(f"\n[{alias}: {usage.get('input_tokens', 0) + usage.get('cache_read_input_tokens', 0)} tokens in, "
+          f"{usage.get('output_tokens', 0)} out, {d.get('num_turns', '?')} turns"
+          + (f", {len(denied)} action(s) refused because they need approval" if denied else "") + "]")
+    return 1 if d.get("is_error") else 0
+
+
+def cmd_models(_ns):
+    for name, m in SERVER_MODELS.items():
+        mark = " (default)" if name == DEFAULT_SERVER_MODEL else ""
+        print(f"{name}{mark}: {m['about']}; needs a {m['min_vram']} GB+ card; context {m['ctx'] // 1024}k")
+    print("Any other Hugging Face GGUF: hf:<user>/<repo>:<quant>  (for example hf:unsloth/Qwen4-35B-A3B-GGUF:Q4_K_M)")
+    return 0
+
+
+def cmd_status(_ns):
+    rp = need_runpod()
+    pods = rp.pods()
+    if not pods:
+        print("No claude-alt server is running. Nothing is being billed for servers.")
+        return 0
+    for p in pods:
+        print(f"{p.get('name')}  status {p.get('status')}  ${float(p.get('cost') or 0):.2f}/hour  "
+              f"stops itself at {p.get('stopAt') or 'no stop time'}  id {p.get('id')}")
+    return 0
+
+
+def cmd_stop(_ns):
+    rp = need_runpod()
+    pods = [p for p in rp.pods() if p.get("status") != "TERMINATED"]
+    for p in pods:
+        rp.delete(p["id"])
+        log("manual_delete", pod=p["id"])
+        (STATE / "servers" / f"{p['id']}.json").unlink(missing_ok=True)
+        print(f"deleted {p.get('name')} ({p.get('status')})")
+    if not pods:
+        print("No claude-alt server was running.")
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    passthrough = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, passthrough = argv[:i], argv[i + 1:]
+    ap = argparse.ArgumentParser(prog="claude-alt", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("server", "ask", "delegate"):
+        p = sub.add_parser(name)
+        if name != "server":
+            p.add_argument("route", choices=["server"])
+            p.add_argument("text")
+        p.add_argument("model", nargs="?", default=None) if name == "server" else p.add_argument("--model", default=None)
+        p.add_argument("--max-price", type=float, default=DEFAULT_MAX_PRICE,
+                       help=f"highest $/hour to accept for the GPU (default {DEFAULT_MAX_PRICE})")
+        if name == "server":
+            p.add_argument("--no-phone", action="store_true",
+                           help="do not connect the Telegram bot to this session")
+    sub.add_parser("models")
+    sub.add_parser("server-status")
+    sub.add_parser("server-stop")
+    ns = ap.parse_args(argv)
+    if ns.cmd == "server":
+        return cmd_drive(ns, passthrough)
+    return {"ask": cmd_ask, "delegate": cmd_delegate, "models": cmd_models,
+            "server-status": cmd_status, "server-stop": cmd_stop}[ns.cmd](ns)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

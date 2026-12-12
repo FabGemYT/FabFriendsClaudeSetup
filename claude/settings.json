@@ -319,7 +319,8 @@
   "enabledPlugins": {
     "security-guidance@claude-plugins-official": false,
     "expo@claude-plugins-official": false,
-    "typescript-lsp@claude-plugins-official": true
+    "typescript-lsp@claude-plugins-official": true,
+    "telegram@claude-plugins-official": false
   },
   "extraKnownMarketplaces": {
     "claude-plugins-official": {
