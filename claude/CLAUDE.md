@@ -320,9 +320,9 @@ Checkpoints/rewind (Esc twice) is the safety net, so take bold edits and roll ba
 wrong. Cloud Routines and `claude --bare` BYPASS the guardrails. `/goal` drives one task to a
 verifiable finish; `/loop` polls; `/verify` runs the app and checks it like a user before a PR.
 
-**Other models: `claude-alt`.** `claude-alt server [model]` opens this same setup on a Hugging Face
-model on your own Runpod GPU (it needs `RUNPOD_API_KEY` in `~/.claude/.env.local`); the server is
-deleted when the session ends and stops by itself if the launcher dies. From a normal session,
+**Other models: `claude-alt`.** `claude-alt [model]` opens this same setup on a Hugging Face model
+on your own Runpod GPU (it needs `RUNPOD_API_KEY` in `~/.claude/.env.local`); the server is deleted
+when the session ends and stops by itself if the launcher dies. From a normal session,
 `claude-alt ask server "<question>"` returns one read-only answer and `claude-alt delegate server
 "<task>"` has that model work on a git worktree for review. Those sessions have no Remote Control
 and no auto mode, and everything they read goes to that provider. Never reach them with `/model`.

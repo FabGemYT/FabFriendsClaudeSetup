@@ -10,7 +10,8 @@ ROUTES
                    launcher dies (Runpod's stop timer, pushed forward while you work).
 
 USES
-  claude-alt server [MODEL] [-- claude args]   drive a full session in this terminal
+  claude-alt [MODEL]                           a full session in this terminal, like `claude`
+  claude-alt server [MODEL] [-- claude args]   the same, spelled out
   claude-alt ask ROUTE "question"              one answer; it can read files, never change them
   claude-alt delegate ROUTE "task"             works on a new git worktree, commits, never pushes
   claude-alt models                            the server models you can name
@@ -81,9 +82,13 @@ SERVER_MODELS = {
     },
     # Picked from Hugging Face on 12 Dec 2026 (most downloaded and liked recent uncensored GGUFs,
     # official base model, GGUF files only). Qwen 4 keeps a cache on 10 of 40 layers: ~1.4 GB at 128k.
+    # The repo holds several Q4_K_M builds (the split v6 build at the root and a single-file build
+    # in recompute-20261205/), so the file is pinned: shard 1 of the split build, whose shard 2 is
+    # only the n-gram lookup table and is fetched beside it.
     "qwen4": {
-        "hf": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M",
-        "about": "Qwen 4 35B-A3B uncensored by AtomicChat, the newest Qwen and the most downloaded uncensored model (Q4_K_M, 38.6 GB)",
+        "hf": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        "hf_file": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+        "about": "Qwen 4 35B-A3B uncensored by Atomic Chat, the newest Qwen and the most downloaded uncensored model (Q4_K_M, 38.6 GB)",
         "min_vram": 48, "ctx": 131072, "extra": [],
     },
     "qwen38-huihui": {
@@ -92,13 +97,28 @@ SERVER_MODELS = {
         "min_vram": 32, "ctx": 131072, "extra": [],
     },
 }
-DEFAULT_SERVER_MODEL = "qwen38"
+DEFAULT_SERVER_MODEL = "qwen4"   # live-tested 12 Dec: answered, and fixed + committed a bug as a delegate
 
 # Phone control for driven sessions: Anthropic's own Telegram channel plugin. It is installed but
 # DISABLED in settings.json, because once enabled it connects in every session and each new one
 # takes the bot from the last; claude-alt switches it on for its own session only.
 PHONE_PLUGIN = "telegram@claude-plugins-official"
 TELEGRAM_ENV = CLAUDE_DIR / "channels" / "telegram" / ".env"
+
+
+def plain_line_endings(path):
+    """The plugin reads its token with /^(\\w+)=(.*)$/, which a Windows "\\r" at the line end
+    defeats: the bot then quits at once ("TELEGRAM_BOT_TOKEN required"), as it did on 12 Dec.
+    Strip any \\r before the bot starts. True if the file was changed."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if b"\r" not in data:
+        return False
+    path.write_bytes(data.replace(b"\r\n", b"\n").replace(b"\r", b""))
+    log("telegram_env_fixed")
+    return True
 
 SECRET_READ_DENY = ["Read(**/.env*)", "Read(~/.claude/.env.local)", "Read(~/.claude/secrets/**)",
                     "Read(**/*.pem)", "Read(**/*.key)", "Read(**/.credentials*)"]
@@ -334,6 +354,8 @@ def pod_body(alias, spec, gpu, api_key):
     args = ["-hf", spec["hf"], "--no-mmproj", "--alias", alias, "-c", str(spec["ctx"]), "-ngl", "99", "-fa", "on",
             "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "-np", "2", "--kv-unified", "--jinja",
             "--port", str(PORT), "--host", "0.0.0.0"] + list(spec.get("extra", []))
+    if spec.get("hf_file"):
+        args[2:2] = ["-hff", spec["hf_file"]]   # an exact file beats a quant tag that matches several
     return {
         "name": f"{POD_PREFIX}{alias}-{dt.datetime.now().strftime('%m%d-%H%M%S')}"[:60],
         "image": IMAGE,
@@ -620,13 +642,146 @@ def fold_system_messages(body):
     return {**body, "messages": out}
 
 
+def sanitize_schema(schema):
+    """Rewrite what llama.cpp's grammar converter refuses in a tool's input schema to the same
+    meaning. It refuses a `false` sub-schema ("false matches nothing, the grammar cannot express
+    it", common/json-schema.cpp), and Higgsfield's 3D tool has `"prefixItems": [...], "items":
+    false`, which failed every request in an online store. Only the places that converter reads are
+    touched; values such as enum, const and default never are."""
+    if not isinstance(schema, dict):
+        return schema
+    out = dict(schema)
+    props = out.get("properties")
+    if isinstance(props, dict):
+        gone = [k for k, v in props.items() if v is False]       # false: "must not be present"
+        out["properties"] = {k: sanitize_schema(v) for k, v in props.items() if v is not False}
+        if gone and isinstance(out.get("required"), list):
+            out["required"] = [r for r in out["required"] if r not in gone]
+    if isinstance(out.get("additionalProperties"), dict):
+        out["additionalProperties"] = sanitize_schema(out["additionalProperties"])
+    for key in ("anyOf", "oneOf", "allOf"):
+        if isinstance(out.get(key), list):
+            out[key] = [sanitize_schema(s) for s in out[key] if s is not False]   # false never matches
+    for key in ("prefixItems", "items"):
+        if isinstance(out.get(key), list):                        # a tuple: a false entry ends it
+            cut = next((i for i, s in enumerate(out[key]) if s is False), len(out[key]))
+            out[key] = [sanitize_schema(s) for s in out[key][:cut]]
+    if out.get("items") is False:                                 # nothing beyond the tuple
+        del out["items"]
+        if "prefixItems" not in out:
+            out["maxItems"] = 0
+    elif isinstance(out.get("items"), dict):
+        out["items"] = sanitize_schema(out["items"])
+    for key in ("$defs", "definitions"):
+        if isinstance(out.get(key), dict):
+            out[key] = {k: sanitize_schema(v) for k, v in out[key].items()}
+    return out
+
+
+def _tool_refs(msgs):
+    names = set()
+    for m in msgs if isinstance(msgs, list) else []:
+        for b in _blocks(m.get("content")) if isinstance(m, dict) else []:
+            if b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+                names.update(c.get("tool_name") for c in b["content"]
+                             if isinstance(c, dict) and c.get("type") == "tool_reference")
+    return names
+
+
+def _expand_refs(msg, defs):
+    """Each tool_reference in a tool result becomes the <functions> text that ToolSearch's own
+    description promises, which Anthropic's server would have rendered."""
+    if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+        return msg
+    content = []
+    for b in msg["content"]:
+        inner = b.get("content") if isinstance(b, dict) and b.get("type") == "tool_result" else None
+        if isinstance(inner, list) and any(isinstance(c, dict) and c.get("type") == "tool_reference" for c in inner):
+            kept, lines = [], []
+            for c in inner:
+                if not (isinstance(c, dict) and c.get("type") == "tool_reference"):
+                    kept.append(c)
+                    continue
+                if not lines:
+                    kept.append(None)                             # where the <functions> block goes
+                t = defs.get(c.get("tool_name"))
+                lines.append("<function>" + json.dumps({"description": t.get("description", ""), "name": t["name"],
+                             "parameters": t["input_schema"]}, ensure_ascii=False) + "</function>" if t else
+                             f"{c.get('tool_name')} cannot be used in this session: the model server cannot read it.")
+            block = {"type": "text", "text": "<functions>\n" + "\n".join(lines) + "\n</functions>"}
+            b = {**b, "content": [block if c is None else c for c in kept]}
+        content.append(b)
+    return {**msg, "content": content}
+
+
+def adapt_request(body, dropped=frozenset()):
+    """What the relay changes in a /v1/messages body so an open model server takes it:
+    - tool search answered here, as Anthropic's server would: a tool marked defer_loading goes up
+      only once a tool_reference names it, without the flag (so the placeholder never does), and
+      each tool_reference becomes <functions> text;
+    - tool schemas rewritten where llama.cpp refuses them; Anthropic-only fields (strict,
+      context_management) and Anthropic's server tools (no input schema) left out; tools the server
+      refused earlier in this session (dropped) left out;
+    - mid-conversation system messages folded (fold_system_messages)."""
+    body = dict(body)
+    body.pop("context_management", None)
+    msgs = body.get("messages")
+    refs, defs = _tool_refs(msgs), {}
+    if isinstance(body.get("tools"), list):
+        kept = []
+        for t in body["tools"]:
+            if not isinstance(t, dict) or "input_schema" not in t or t.get("name") in dropped:
+                continue
+            if t.get("defer_loading") and t.get("name") not in refs:
+                continue
+            t = {k: v for k, v in t.items() if k not in ("defer_loading", "strict")}
+            t["input_schema"] = sanitize_schema(t["input_schema"])
+            defs[t.get("name")] = t
+            kept.append(t)
+        body["tools"] = kept
+        if not kept:
+            body.pop("tools")
+            body.pop("tool_choice", None)
+    if refs and isinstance(msgs, list):
+        body["messages"] = [_expand_refs(m, defs) for m in msgs]
+    return fold_system_messages(body)
+
+
+SCHEMA_ERROR = re.compile(r"JSON schema error at (#[^:\s\"]*)")
+
+
+def schema_error_tools(payload, body):
+    """The tools whose input schema has the path named in a llama.cpp "JSON schema error at #/..."
+    answer, so the relay can leave out that one tool instead of failing every request. Empty when
+    the answer is something else or names a path every tool has."""
+    m = SCHEMA_ERROR.search(payload.decode("utf-8", "replace") if isinstance(payload, bytes) else str(payload))
+    tools = [t for t in body.get("tools") or [] if isinstance(t, dict)]
+    if not m:
+        return set()
+    hits = set()
+    for t in tools:
+        node = t.get("input_schema")
+        for part in [p for p in m.group(1)[1:].split("/") if p]:
+            if isinstance(node, dict) and part in node:
+                node = node[part]
+            elif isinstance(node, list) and part.isdigit() and int(part) < len(node):
+                node = node[int(part)]
+            else:
+                break
+        else:
+            hits.add(t.get("name"))
+    return hits if len(hits) < len(tools) else set()
+
+
 class Relay:
     """127.0.0.1 relay between Claude Code and the model server. Forwards every request and streams
-    every answer back unchanged, except that /v1/messages bodies get fold_system_messages()."""
+    every answer back unchanged, except that /v1/messages bodies go through adapt_request(), and a
+    "JSON schema error" answer leaves out the tool it names and sends again (at most twice)."""
 
     def __init__(self, upstream):
         u = urllib.parse.urlsplit(upstream.rstrip("/"))
         self.scheme, self.netloc, self.prefix = u.scheme, u.netloc, u.path.rstrip("/")
+        self.dropped = set()
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -648,55 +803,68 @@ class Relay:
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def forward(self, h, data):
+        body = None
         if data and h.path.split("?")[0].startswith("/v1/messages"):
             try:
-                data = json.dumps(fold_system_messages(json.loads(data))).encode()
+                body = json.loads(data)
             except ValueError:
                 pass
         headers = {k: v for k, v in h.headers.items()
                    if k.lower() not in ("host", "content-length", "connection", "accept-encoding")}
         headers["Accept-Encoding"] = "identity"
-        if data is not None:
-            headers["Content-Length"] = str(len(data))
-        conn = (http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection)(self.netloc, timeout=900)
         sent = False
-        try:
-            conn.request(h.command, self.prefix + h.path, body=data, headers=headers)
-            resp = conn.getresponse()
-            h.send_response(resp.status)
-            for k, v in resp.getheaders():
-                if k.lower() not in ("transfer-encoding", "connection", "content-length"):
-                    h.send_header(k, v)
-            if "text/event-stream" not in (resp.getheader("content-type") or ""):
-                payload = resp.read()
-                h.send_header("Content-Length", str(len(payload)))
-                h.end_headers()
-                sent = True
-                h.wfile.write(payload)
-            else:
-                h.end_headers()
-                sent = True
-                while True:
-                    line = resp.readline()
-                    if not line:
-                        break
-                    h.wfile.write(line)
-                    h.wfile.flush()
-        except (OSError, http.client.HTTPException) as e:
-            log("relay_error", error=str(e)[:200])
-            if not sent:
-                try:
-                    msg = json.dumps({"type": "error", "error": {"type": "api_error",
-                                      "message": f"claude-alt relay could not reach the model server: {e}"}}).encode()
-                    h.send_response(502)
-                    h.send_header("content-type", "application/json")
-                    h.send_header("Content-Length", str(len(msg)))
+        for attempt in range(3):
+            if isinstance(body, dict):
+                data = json.dumps(adapt_request(body, self.dropped)).encode()
+            if data is not None:
+                headers["Content-Length"] = str(len(data))
+            conn = (http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection)(self.netloc, timeout=900)
+            try:
+                conn.request(h.command, self.prefix + h.path, body=data, headers=headers)
+                resp = conn.getresponse()
+                stream = "text/event-stream" in (resp.getheader("content-type") or "")
+                payload = None if stream else resp.read()
+                if payload is not None and resp.status >= 400 and isinstance(body, dict) and attempt < 2:
+                    bad = schema_error_tools(payload, json.loads(data)) - self.dropped
+                    if bad:
+                        self.dropped |= bad
+                        log("tool_dropped", tools=sorted(bad), error=payload[:300].decode("utf-8", "replace"))
+                        continue
+                h.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        h.send_header(k, v)
+                if payload is not None:
+                    h.send_header("Content-Length", str(len(payload)))
                     h.end_headers()
-                    h.wfile.write(msg)
-                except OSError:
-                    pass
-        finally:
-            conn.close()
+                    sent = True
+                    h.wfile.write(payload)
+                else:
+                    h.end_headers()
+                    sent = True
+                    while True:
+                        line = resp.readline()
+                        if not line:
+                            break
+                        h.wfile.write(line)
+                        h.wfile.flush()
+                return
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                log("relay_error", error=str(e)[:200])
+                if not sent:
+                    try:
+                        msg = json.dumps({"type": "error", "error": {"type": "api_error",
+                                          "message": f"claude-alt relay could not reach the model server: {e}"}}).encode()
+                        h.send_response(502)
+                        h.send_header("content-type", "application/json")
+                        h.send_header("Content-Length", str(len(msg)))
+                        h.end_headers()
+                        h.wfile.write(msg)
+                    except OSError:
+                        pass
+                return
+            finally:
+                conn.close()
 
     def close(self):
         self.httpd.shutdown()
@@ -707,7 +875,11 @@ class Relay:
 
 def lane_env(base_url, token, model, ctx, route):
     env = dict(os.environ)
-    for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+    # CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS stays unset: it forces tool search off, and a project
+    # like an online store does not fit the window without it. What open servers cannot use (server-side
+    # context edits, server tools such as the advisor) is left out by the relay (adapt_request);
+    # auto mode's server-side review never starts because these sessions run in Manual.
+    for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"):
         env.pop(k, None)
     env.update({
         "ANTHROPIC_BASE_URL": base_url,
@@ -717,9 +889,6 @@ def lane_env(base_url, token, model, ctx, route):
         "ANTHROPIC_DEFAULT_SONNET_MODEL": model, "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
         "CLAUDE_CODE_SUBAGENT_MODEL": model,
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(ctx), "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx),
-        # Only the features third-party servers understand: no server-side context edits,
-        # no advisor, and no asking Anthropic's server to review actions.
-        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
         "CLAUDE_ALT_ROUTE": route,
     })
     return env
@@ -727,13 +896,19 @@ def lane_env(base_url, token, model, ctx, route):
 
 def lane_args(model, about, provider, mode, phone=False):
     overlay = {
-        # Deferred tools are Anthropic-only; the August lane died on exactly this (a 400 on the
-        # first tool call). "false" sends every tool normally (measured 2026-12-12 on 2.1.346).
-        "env": {"ENABLE_TOOL_SEARCH": "false"},
+        # Tool search on: 16 tools go up front and the rest are loaded with ToolSearch when needed.
+        # an online store' Higgsfield server alone is 229 tools, about 130k tokens, more than the whole
+        # window. Only Anthropic's servers understand deferred tools (the August lane died on a
+        # 400 at its first tool call), so the relay answers that half (adapt_request). "auto"
+        # was measured to defer nothing here, so "true" (2026-12-12, 2.1.346).
+        "env": {"ENABLE_TOOL_SEARCH": "true"},
         "permissions": {"deny": SECRET_READ_DENY},
     }
     if phone and mode == "drive":
         overlay["enabledPlugins"] = {PHONE_PLUGIN: True}
+        # Manual mode would stop every reply for a "yes <code>". The plugin itself refuses any chat
+        # outside access.json (assertAllowedChat) and its own token files (assertSendable).
+        overlay["permissions"]["allow"] = ["mcp__plugin_telegram_telegram__*"]
     if mode == "delegate":
         overlay["worktree"] = {"baseRef": "head"}
     notice = (f"This session runs on {about} through {provider}, not on Claude. Everything you read is sent to "
@@ -746,6 +921,10 @@ def lane_args(model, about, provider, mode, phone=False):
                    "End with a short summary of what you changed and what is left.")
     if mode == "ask":
         notice += " Answer the question directly. You may read files; do not change anything."
+    if phone and mode == "drive":
+        # Measured 2026-12-12: with tool search on, the Telegram tools are deferred like any other.
+        notice += (" Messages from the user's phone arrive here through Telegram. To answer one, first load the "
+                   "reply tool with ToolSearch (query \"select:mcp__plugin_telegram_telegram__reply\"), then call it.")
     # auto mode would send its safety checks to this model (measured: 10 classifier calls,
     # then a block), so these sessions use Manual.
     args = ["--settings", json.dumps(overlay), "--fallback-model", model,
@@ -824,6 +1003,8 @@ def cmd_drive(ns, passthrough):
         relay = Relay(server.url)
         env = lane_env(relay.url, server.key, alias, spec["ctx"], "server")
         phone = TELEGRAM_ENV.exists() and not ns.no_phone
+        if phone:
+            plain_line_endings(TELEGRAM_ENV)
         argv = [resolve_claude()] + lane_args(alias, spec["about"], "your Runpod GPU server", "drive",
                                               phone=phone) + passthrough
         if phone:
@@ -940,12 +1121,24 @@ def cmd_stop(_ns):
     return 0
 
 
+COMMANDS = ("server", "ask", "delegate", "models", "server-status", "server-stop")
+
+
+def normalize_args(argv):
+    """`claude-alt` alone opens a session like `claude` does (The owner's first try, 12 Dec, got a
+    usage error), and `claude-alt qwen4` or `claude-alt --no-phone` mean `claude-alt server ...`."""
+    if argv and (argv[0] in COMMANDS or argv[0] in ("-h", "--help")):
+        return argv
+    return ["server"] + argv
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     passthrough = []
     if "--" in argv:
         i = argv.index("--")
         argv, passthrough = argv[:i], argv[i + 1:]
+    argv = normalize_args(argv)
     ap = argparse.ArgumentParser(prog="claude-alt", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)

@@ -912,7 +912,7 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   | --- | --- | --- | --- |
   | `claude` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | everything, 99% of the time |
   | `claude-chrome` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | same, with the browser bridge on |
-  | `claude-alt server [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default the video's Qwen 3.8 27B uncensored (Q6_K) | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
+  | `claude-alt [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default Atomic Chat's Qwen 4 35B-A3B uncensored (Q4_K_M, 48 GB card); also `qwen38` (the video's), `qwen38-small`, `qwen38-huihui` | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
 
   **`claude-alt` (2026-12-12, the owner's decision; plan, sources and status in `hq/CLAUDE_ALT_PLAN.md`).**
   Other models inside this same harness, not through OpenRouter (The owner's call). Routes: `server` now;
@@ -921,9 +921,22 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   normal session, so it works from the owner's phone), `delegate` (a git worktree under
   `.claude/worktrees/`, commits, never pushes; Opus reviews it). Measured on 2.1.346 against a fake
   server before it was written, and each point is pinned in `bin/test-claude-alt.py`:
-  - `ENABLE_TOOL_SEARCH` goes in as `"false"` through `--settings` (flag settings beat user
-    settings). `""` no longer suffices: it still sends a `DeferredToolPlaceholder` tool with
-    `defer_loading`, the field that killed the August lane.
+  - Tool search is ON: `ENABLE_TOOL_SEARCH` goes in as `"true"` through `--settings` (flag
+    settings beat the owner's `auto:5`), and `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` is never passed on,
+    because it forces tool search off and nothing but managed settings overrides that. Measured in
+    an online store: 16 tools in the first request instead of 261; `"auto"` deferred nothing (261 tools,
+    about 150k tokens, more than the 131k window). Until 12 Dec it went in as `"false"`.
+  - The relay does Anthropic's server half of tool search, which no open server does: a tool
+    marked `defer_loading` goes up only once a `tool_reference` in the conversation names it
+    (Claude Code adds each loaded tool to `tools` with that flag; the `DeferredToolPlaceholder`
+    never goes), the flag removed; each `tool_reference` becomes the `<functions>` text ToolSearch's
+    description promises; `context_management`, `strict` and server tools (no `input_schema`) are
+    left out. llama.cpp master passes `defer_loading` and `tool_reference` to the model's own
+    template, and Qwen's templates were not written for them.
+  - Tool schemas llama.cpp cannot compile into a grammar are rewritten to the same meaning
+    (`items: false` beside `prefixItems` dropped, alone it becomes `maxItems: 0`, a `false`
+    property or `anyOf`/`oneOf` member removed). Anything else it refuses ("JSON schema error at
+    #/..."): the relay leaves out the tool with that path, logs `tool_dropped`, and sends again.
   - `--fallback-model` is the route's own model. `--permission-mode manual`: auto mode stays ON
     with a non-Claude model and sends its classifier calls to that model (10 calls, then "could not
     evaluate this action", a block). Headless uses add `--permission-prompts none`, so only what the
@@ -963,7 +976,39 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     the last (its server.ts kills the previous poller). The lane enables it for itself through
     `--settings` and adds `--channels`. Bot: the June Hermes bot (@FabMesBot), token in
     `~/.claude/channels/telegram/.env`, `access.json` allowlist = the owner's Telegram id only. Approve a
-    prompt from Telegram with `yes <code>`.
+    prompt from Telegram with `yes <code>`. **That .env must have plain `\n` line endings**: the
+    plugin reads it with `/^(\w+)=(.*)$/`, a trailing `\r` defeats it, and the bot quits at once
+    ("TELEGRAM_BOT_TOKEN required"). It did on 12 Dec, because Python's `write_text` on Windows
+    writes `\r\n`; the launcher now strips any `\r` before connecting the bot. Verified that day:
+    with the token read, the bot says "polling as @FabMesBot", and Claude Code registers the
+    channel on a non-Anthropic server (a hidden interactive session showed "messages from
+    plugin:telegram... inject directly in this session").
+  - Phone, first real try (12 Dec, an online store, merged #89 build): the bot delivered the owner's "hi", then
+    every model request failed with `500 JSON schema error at
+    #/properties/transform/properties/position/items: false schema is not supported`. Cause: the
+    Higgsfield server (local scope there, 229 tools) has one tool with `prefixItems` plus `items:
+    false`, and its 229 descriptions (about 517,000 characters) would not fit the window anyway.
+    Fixed by the two relay points above. Replayed on the captured tools: 1 of 261 refused before,
+    none after. Live: Qwen 4 in an online store loaded that tool and the balance tool through ToolSearch
+    and described both correctly (2 turns, 41 seconds, about 44k tokens a turn, $0.02).
+  - With tool search on, the Telegram tools are deferred like any other, so a phone session's
+    notice names the ToolSearch query for `mcp__plugin_telegram_telegram__reply`, and the lane
+    allows `mcp__plugin_telegram_telegram__*` (Manual mode would otherwise stop every reply for a
+    `yes <code>`). Safe because the plugin refuses any chat outside `access.json`
+    (`assertAllowedChat`) and its own token files (`assertSendable`); proven with a fake model whose
+    reply to chat "1" ran without a prompt and was refused by the plugin.
+  - First use after a merge (12 Dec): the laptop gets merged harness PRs only when a session
+    starts, at most every 10 minutes (`hooks/sync-harness.sh`, stamp `state/last-harness-sync`), so
+    a launcher typed straight after merging can be missing. Check with `git -C ~/.claude rev-list
+    --left-right --count HEAD...origin/main`; run the sync by hand if it is behind.
+  - Bare `claude-alt` opens a session like `claude` does; `claude-alt qwen4` (or any model name,
+    or `hf:...`) is short for `claude-alt server qwen4`.
+  - Default model since 12 Dec: Atomic Chat's Qwen 4 35B-A3B uncensored (The owner's rule: uncensored and
+    abliterated are the same family here, so "uncensored"; it is also the newer, faster, agent-built
+    model). Pinned to `-hff Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf` because the repo
+    holds several Q4_K_M builds; llama.cpp fetched shard 2 (the n-gram table) by itself. Live: ready
+    in 1.1 minutes on an A40, answered correctly ($0.01), and as a delegate fixed a bug and
+    committed it in 5 turns ($0.02). The video's Qwen 3.8 stays available as `qwen38`.
 
   **The OpenRouter lane (`claude-or`) was DROPPED on 2026-08-05, deliberately. Do not rebuild it
   without re-reading this paragraph and hq log Session 21.** It worked for plain completions but

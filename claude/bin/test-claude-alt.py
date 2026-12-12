@@ -15,6 +15,8 @@ import sys
 import tempfile
 import threading
 import traceback
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -52,6 +54,8 @@ class Fake:
         self.health_ok_after = 2
         self.health_calls = 0
         self.messages = []
+        self.refused = []       # what the strict model server refused, and why
+        self.window_chars = 520_000   # about 130k tokens: a request over this is "too big"
         self.script = []        # scripted tool calls for /v1/messages, consumed in order
         self.hf_files = [{"path": "Model-Q4_K_M.gguf", "size": 40_000_000_000},
                          {"path": "Model-Q6_K-00001-of-00002.gguf", "size": 30_000_000_000},
@@ -60,6 +64,46 @@ class Fake:
 
 
 FAKE = Fake()
+
+
+def schema_refusal(schema, path="#"):
+    """What llama.cpp's grammar converter refuses (common/json-schema.cpp), in the places it reads:
+    a false sub-schema, and an empty enum. Returns (path, reason) or None."""
+    if schema is False:
+        return path, "false schema is not supported"
+    if not isinstance(schema, dict):
+        return None
+    if "enum" in schema and not schema["enum"]:
+        return path, "enum must be a non-empty array"
+    subs = [(f"{path}/properties/{k}", v) for k, v in (schema.get("properties") or {}).items()]
+    key = "items" if "items" in schema else ("prefixItems" if "prefixItems" in schema else None)
+    if key:
+        v = schema[key]
+        subs += [(f"{path}/{key}/{i}", s) for i, s in enumerate(v)] if isinstance(v, list) else [(f"{path}/{key}", v)]
+    for k in ("anyOf", "oneOf", "allOf"):
+        subs += [(f"{path}/{k}/{i}", s) for i, s in enumerate(schema.get(k) or [])]
+    for p, s in subs:
+        found = schema_refusal(s, p)
+        if found:
+            return found
+    return None
+
+
+def strict_refusal(body):
+    """A strict server's answer to fields only Anthropic's servers understand: (status, message)."""
+    if "context_management" in body:
+        return 400, "context_management: Extra inputs are not permitted"
+    for i, t in enumerate(body.get("tools") or []):
+        if "defer_loading" in t or "strict" in t:
+            return 400, f"tools.{i}.defer_loading: Extra inputs are not permitted"
+        found = schema_refusal(t.get("input_schema"))
+        if found:
+            return 500, f"JSON schema error at {found[0]}: {found[1]}"
+    if "tool_reference" in json.dumps(body.get("messages") or []):
+        return 400, "messages: unknown content block type tool_reference"
+    if len(json.dumps(body)) > FAKE.window_chars:
+        return 400, "the request exceeds the available context size, try increasing it"
+    return None
 
 
 def text_of(content):
@@ -173,6 +217,15 @@ class Handler(BaseHTTPRequestHandler):
                                       "tools": [], "deferred": [], "system": "", "refused_system_role": True})
             return self._send(500, {"error": {"code": 500, "type": "server_error",
                                               "message": "System message must be at the beginning."}})
+        # ...and like a strict open server: Anthropic-only fields, schemas llama.cpp cannot
+        # compile, and a request bigger than the window are refused. Claude Code quietly retries
+        # some of these without tool search, so every refusal is recorded for the tests to see.
+        refusal = strict_refusal(body)
+        if refusal:
+            with FAKE.lock:
+                FAKE.refused.append(refusal[1])
+            return self._send(refusal[0], {"error": {"code": refusal[0], "type": "invalid_request_error",
+                                                     "message": refusal[1]}})
         system = body.get("system")
         sys_text = system if isinstance(system, str) else " ".join(
             b.get("text", "") for b in (system or []) if isinstance(b, dict))
@@ -187,6 +240,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "model": body.get("model"), "tools": [t.get("name") for t in body.get("tools") or []],
                                   "deferred": [t.get("name") for t in body.get("tools") or [] if t.get("defer_loading")],
                                   "system": sys_text, "results": len(results),
+                                  "result_text": " ".join(text_of(b.get("content")) for b in results),
                                   "last": text_of((msgs[-1] if msgs else {}).get("content"))[:160]})
             # Only the main conversation (it offers tools) follows the script; Claude Code's side
             # requests (titles, summaries) carry no tools and always get plain text.
@@ -290,6 +344,34 @@ def check(cond, msg):
 
 # --------------------------------------------------------------------------- unit cases
 
+def test_bare_command_and_shortcuts_open_a_session():
+    n = CA.normalize_args
+    check(n([]) == ["server"], "bare claude-alt opens a session, like claude")
+    check(n(["qwen4"]) == ["server", "qwen4"] and n(["hf:a/b:Q4_K_M"]) == ["server", "hf:a/b:Q4_K_M"], "model shortcut")
+    check(n(["--no-phone"]) == ["server", "--no-phone"], "options alone mean a session too")
+    for keep in (["models"], ["server-status"], ["server-stop"], ["ask", "server", "x"], ["delegate", "server", "x"],
+                 ["server", "qwen38"], ["-h"], ["--help"]):
+        check(n(keep) == keep, f"commands pass through unchanged: {keep}")
+
+
+def test_bot_token_file_gets_plain_line_endings():
+    f = TMP / "tg.env"
+    f.write_bytes(b"TELEGRAM_BOT_TOKEN=123:abc\r\n")
+    check(CA.plain_line_endings(f) and f.read_bytes() == b"TELEGRAM_BOT_TOKEN=123:abc\n", "the \\r is stripped")
+    check(not CA.plain_line_endings(f), "a clean file is left alone")
+    check(not CA.plain_line_endings(TMP / "missing.env"), "a missing file is not an error")
+    line = f.read_text(encoding="utf-8").split("\n")[0]
+    check(re.match(r"^(\w+)=(.*)$", line) and "\r" not in line, "the plugin's own pattern now reads the token")
+
+
+def test_pinned_file_beats_an_ambiguous_quant():
+    body = CA.pod_body("qwen4", CA.SERVER_MODELS["qwen4"], {"id": "NVIDIA A40", "cloud": "SECURE", "price": 0.59}, "k")
+    c = body["cmd"]
+    check(c[:4] == ["-hf", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "-hff",
+                    "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"], f"repo then exact file: {c[:4]}")
+    check(CA.SERVER_MODELS["qwen4"]["min_vram"] == 48, "Qwen 4 Q4_K_M (38.6 GB) needs a 48 GB card")
+
+
 def test_gpu_choice_cheapest_fitting_nvidia_in_stock():
     FAKE.gpus = [GPU_H100, GPU_A40, GPU_A6000, GPU_4090, GPU_MI300, GPU_GONE]
     ok, everything = CA.pick_gpus(CA.Runpod("k"), 32, 1.50)
@@ -329,7 +411,7 @@ def test_pod_body_is_locked_leased_and_correct():
 def test_lane_args_carry_every_safeguard():
     drive = CA.lane_args("qwen38", "x", "y", "drive")
     overlay = json.loads(drive[drive.index("--settings") + 1])
-    check(overlay["env"]["ENABLE_TOOL_SEARCH"] == "false", "tool search off (deferred tools are Anthropic-only)")
+    check(overlay["env"]["ENABLE_TOOL_SEARCH"] == "true", "tool search on (the relay answers it; \"auto\" defers nothing)")
     check("Read(**/.env*)" in overlay["permissions"]["deny"], "secret files are unreadable")
     check(drive[drive.index("--permission-mode") + 1] == "manual", "manual, not auto")
     check(drive[drive.index("--fallback-model") + 1] == "qwen38", "fallback stays on the route")
@@ -340,6 +422,12 @@ def test_lane_args_carry_every_safeguard():
     check(ov["enabledPlugins"] == {"telegram@claude-plugins-official": True}
           and phone[phone.index("--channels") + 1] == "plugin:telegram@claude-plugins-official",
           "phone mode switches the Telegram plugin on for this session only")
+    check("select:mcp__plugin_telegram_telegram__reply" in phone[phone.index("--append-system-prompt") + 1]
+          and "Telegram" not in drive[drive.index("--append-system-prompt") + 1],
+          "a phone session is told how to load the deferred reply tool; others are not")
+    check(ov["permissions"]["allow"] == ["mcp__plugin_telegram_telegram__*"] and "allow" not in overlay["permissions"]
+          and ov["permissions"]["deny"] == overlay["permissions"]["deny"],
+          "a phone session may answer on Telegram without a prompt; nothing else is newly allowed")
     ask_phone = CA.lane_args("qwen38", "x", "y", "ask", phone=True)
     check("--channels" not in ask_phone, "headless uses never hold the bot")
     ask = CA.lane_args("qwen38", "x", "y", "ask")
@@ -348,10 +436,120 @@ def test_lane_args_carry_every_safeguard():
     check(ask[ask.index("--permission-prompts") + 1] == "none", "ask never waits for a person")
     dele = CA.lane_args("qwen38", "x", "y", "delegate")
     check(json.loads(dele[dele.index("--settings") + 1])["worktree"]["baseRef"] == "head", "delegate branches from HEAD")
-    env = CA.lane_env("http://u", "tok", "qwen38", 131072, "server")
+    os.environ["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
+    try:
+        env = CA.lane_env("http://u", "tok", "qwen38", 131072, "server")
+    finally:
+        del os.environ["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"]
     check(env["ANTHROPIC_AUTH_TOKEN"] == "tok" and "ANTHROPIC_API_KEY" not in env, "only the route's token")
     check(all(env[k] == "qwen38" for k in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
               "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")), "every model slot is the route's model")
+    check("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS" not in env,
+          "the switch that forces tool search off is never passed on, even when inherited")
+
+
+def test_tool_search_is_answered_by_the_relay():
+    """The shape measured from Claude Code 2.1.346 in an online store after ToolSearch loaded two tools."""
+    schema = {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}
+    body = {"model": "qwen4", "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+            "tools": [{"name": "Bash", "description": "run", "input_schema": schema},
+                      {"name": "ToolSearch", "description": "search", "input_schema": schema, "strict": True},
+                      {"name": "DeferredToolPlaceholder", "description": "never call", "defer_loading": True,
+                       "input_schema": {"type": "object", "properties": {}}},
+                      {"name": "WebFetch", "description": "Fetches a URL — fast", "input_schema": schema,
+                       "defer_loading": True},
+                      {"name": "mcp__higgsfield__balance", "description": "credits", "defer_loading": True,
+                       "input_schema": {"type": "object", "properties": {}}},
+                      {"name": "NotebookEdit", "description": "not loaded yet", "defer_loading": True, "input_schema": schema},
+                      {"type": "web_search_20250305", "name": "web_search"}],
+            "messages": [{"role": "user", "content": "load two tools"},
+                         {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch",
+                                                            "input": {"query": "select:WebFetch,mcp__higgsfield__balance"}}]},
+                         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+                             {"type": "tool_reference", "tool_name": "WebFetch"},
+                             {"type": "tool_reference", "tool_name": "mcp__higgsfield__balance"},
+                             {"type": "tool_reference", "tool_name": "mcp__gone__tool"}]}]},
+                         {"role": "system", "content": "a reminder after the result"}]}
+    out = CA.adapt_request(body)
+    names = [t["name"] for t in out["tools"]]
+    check(names == ["Bash", "ToolSearch", "WebFetch", "mcp__higgsfield__balance"],
+          f"loaded tools go up, the placeholder, unloaded tools and server tools do not: {names}")
+    check(strict_refusal(out) is None, f"nothing a strict server refuses: {strict_refusal(out)}")
+    result = out["messages"][2]["content"][0]
+    check(result["type"] == "tool_result" and len(result["content"]) == 1, f"one text block per result: {result}")
+    text = result["content"][0]["text"]
+    check(text.startswith("<functions>\n<function>") and text.endswith("\n</functions>"),
+          f"the <functions> block ToolSearch promises: {text[:120]}")
+    first = json.loads(text.split("<function>")[1].split("</function>")[0])
+    check(first == {"description": "Fetches a URL — fast", "name": "WebFetch", "parameters": schema},
+          f"each line is the tool's full definition: {first}")
+    check("mcp__gone__tool cannot be used" in text, "a tool the request does not carry is named, not invented")
+    check("<system-reminder>" in out["messages"][2]["content"][1]["text"], "system messages are still folded")
+    check(body["tools"][3].get("defer_loading") is True and "context_management" in body,
+          "the original request is not modified")
+    check(CA.adapt_request(out) == out, "adapting twice changes nothing")
+    gone = CA.adapt_request(body, dropped={"WebFetch"})
+    check("WebFetch" not in [t["name"] for t in gone["tools"]] and "WebFetch cannot be used"
+          in gone["messages"][2]["content"][0]["content"][0]["text"], "a tool the server refused stays out")
+
+
+def test_schemas_llama_cpp_refuses_are_rewritten():
+    num = {"type": "number"}
+    higgs = {"type": "object", "properties": {"transform": {"type": "object", "properties": {
+        "position": {"type": "array", "default": [0, 0, 0], "prefixItems": [num, num, num], "items": False}}}}}
+    fixed = CA.sanitize_schema(higgs)
+    pos = fixed["properties"]["transform"]["properties"]["position"]
+    check("items" not in pos and pos["prefixItems"] == [num, num, num] and pos["default"] == [0, 0, 0],
+          f"Higgsfield's fixed-length list keeps its meaning: {pos}")
+    check(schema_refusal(higgs) == ("#/properties/transform/properties/position/items", "false schema is not supported")
+          and schema_refusal(fixed) is None, "the owner's exact error before, none after")
+    check(CA.sanitize_schema({"type": "array", "items": False}) == {"type": "array", "maxItems": 0},
+          "items false alone: an empty list")
+    obj = CA.sanitize_schema({"type": "object", "properties": {"a": num, "secret": False, "items": False},
+                              "required": ["a", "secret"]})
+    check(obj == {"type": "object", "properties": {"a": num}, "required": ["a"]}, f"a false property is removed: {obj}")
+    alt = CA.sanitize_schema({"anyOf": [False, num, {"type": "array", "items": False}]})
+    check(alt == {"anyOf": [num, {"type": "array", "maxItems": 0}]}, f"anyOf members: {alt}")
+    tup = CA.sanitize_schema({"type": "array", "items": [num, False, num]})
+    check(tup == {"type": "array", "items": [num]}, f"a false tuple entry ends the tuple: {tup}")
+    keep = {"type": "object", "properties": {"flag": {"type": "boolean", "enum": [False, True], "default": False,
+            "const": False}}, "additionalProperties": False}
+    check(CA.sanitize_schema(keep) == keep, "enum, default, const and additionalProperties false are untouched")
+    defs = CA.sanitize_schema({"$defs": {"P": {"type": "array", "items": False}}, "properties": {"p": {"$ref": "#/$defs/P"}}})
+    check(defs["$defs"]["P"] == {"type": "array", "maxItems": 0}, "definitions behind a $ref are fixed too")
+
+
+def test_a_tool_the_server_still_refuses_is_left_out():
+    """Anything else llama.cpp refuses: the relay leaves that one tool out and sends again; other
+    errors are passed on untouched, once."""
+    relay = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1")
+    try:
+        def post(body):
+            req = urllib.request.Request(relay.url + "/v1/messages", data=json.dumps(body).encode(), method="POST",
+                                         headers={"content-type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+        odd = {"name": "mcp__x__odd", "description": "d", "input_schema": {"type": "object", "properties": {
+            "mode": {"type": "string", "enum": []}}}}
+        fine = {"name": "Read", "description": "d", "input_schema": {"type": "object", "properties": {"p": {"type": "string"}}}}
+        status, out = post({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "hi"}], "tools": [fine, odd]})
+        check(status == 200 and out["content"][0]["text"] == "pong", f"answered after leaving the tool out: {status} {out}")
+        check(FAKE.refused == ["JSON schema error at #/properties/mode: enum must be a non-empty array"],
+              f"refused once, then accepted: {FAKE.refused}")
+        check(relay.dropped == {"mcp__x__odd"} and FAKE.messages[-1]["tools"] == ["Read"], "only that tool is gone")
+        status, _ = post({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "again"}], "tools": [fine, odd]})
+        check(status == 200 and len(FAKE.refused) == 1, "later requests leave it out without asking again")
+        FAKE.window_chars = 300
+        status, out = post({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "x" * 400}], "tools": [fine]})
+        check(status == 400 and "exceeds the available context size" in out["error"]["message"] and len(FAKE.refused) == 2,
+              f"any other error reaches Claude Code unchanged, sent once: {status} {out}")
+        logged = (TMP / ".claude" / "state" / "claude-alt" / "log.jsonl").read_text(encoding="utf-8")
+        check('"tool_dropped"' in logged and "mcp__x__odd" in logged, "the dropped tool is logged")
+    finally:
+        relay.close()
 
 
 def test_saved_model_is_put_back():
@@ -411,8 +609,11 @@ def test_ask_end_to_end_starts_leases_answers_and_deletes():
     key = FAKE.created[0]["env"]["LLAMA_API_KEY"]
     check(FAKE.messages and all(m["auth"] == f"Bearer {key}" for m in FAKE.messages),
           "every model request carries the server key and nothing else (never the Claude login)")
-    check(all(m["model"] == "qwen38" for m in FAKE.messages), "every request names the route's model")
+    check(all(m["model"] == CA.DEFAULT_SERVER_MODEL for m in FAKE.messages), "every request names the route's model")
+    check(CA.DEFAULT_SERVER_MODEL == "qwen4" and FAKE.created[0]["cmd"][2:4] == ["-hff",
+          "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"], "bare launch runs Qwen 4, its exact file")
     check(all(not m["deferred"] for m in FAKE.messages), "no deferred tools reach the server")
+    check(FAKE.refused == [], f"the strict server refused nothing: {FAKE.refused}")
     check(not any(m.get("refused_system_role") for m in FAKE.messages),
           "no request reached the server with a mid-conversation system message (the relay folds them)")
     main = [m for m in FAKE.messages if m["tools"]]
@@ -478,7 +679,8 @@ def test_delegate_end_to_end_commits_on_a_worktree_branch():
     (repo / ".gitignore").write_text(".claude/\n", encoding="utf-8")
     g("add", "-A")
     g("commit", "-q", "-m", "init")
-    FAKE.script = [("Write", {"file_path": "<CWD>/alt-note.txt", "content": "written by the other model\n"}),
+    FAKE.script = [("ToolSearch", {"query": "select:CronList"}),
+                   ("Write", {"file_path": "<CWD>/alt-note.txt", "content": "written by the other model\n"}),
                    ("Bash", {"command": "git add alt-note.txt && git commit -m \"alt: add note\"",
                              "description": "commit the note"})]
     r = run_alt("delegate", "server", "add a note file and commit it", cwd=repo, timeout=90)
@@ -490,13 +692,24 @@ def test_delegate_end_to_end_commits_on_a_worktree_branch():
     check(not (repo / "alt-note.txt").exists(), "the main checkout is untouched")
     check(g("rev-parse", "--abbrev-ref", "HEAD").stdout.strip() == "main", "still on main")
     check(FAKE.pods == {}, "the server is deleted")
+    check(FAKE.refused == [], f"the strict server refused nothing (no deferred field, no reference): {FAKE.refused}")
+    first = next((m for m in FAKE.messages if m["tools"]), {"tools": []})
+    check("ToolSearch" in first["tools"] and "CronList" not in first["tools"],
+          f"tool search is on: a deferred tool is not sent before it is loaded: {first['tools']}")
+    loaded = [m for m in FAKE.messages if "CronList" in m["tools"]]
+    check(loaded and "<functions>" in loaded[0]["result_text"] and '"name": "CronList"' in loaded[0]["result_text"],
+          "after ToolSearch the tool is sent, and its result reads as the tool's definition")
 
 
 if __name__ == "__main__":
     only = sys.argv[1:]
-    for fn in (test_gpu_choice_cheapest_fitting_nvidia_in_stock, test_a_card_that_just_failed_goes_last,
+    for fn in (test_bare_command_and_shortcuts_open_a_session, test_bot_token_file_gets_plain_line_endings,
+               test_pinned_file_beats_an_ambiguous_quant,
+               test_gpu_choice_cheapest_fitting_nvidia_in_stock, test_a_card_that_just_failed_goes_last,
                test_pod_body_is_locked_leased_and_correct,
-               test_lane_args_carry_every_safeguard, test_saved_model_is_put_back,
+               test_lane_args_carry_every_safeguard, test_tool_search_is_answered_by_the_relay,
+               test_schemas_llama_cpp_refuses_are_rewritten, test_a_tool_the_server_still_refuses_is_left_out,
+               test_saved_model_is_put_back,
                test_any_hugging_face_model_is_sized_from_its_files, test_system_messages_are_folded_into_user_turns,
                test_ask_end_to_end_starts_leases_answers_and_deletes, test_full_market_falls_back_to_the_next_card,
                test_a_machine_that_dies_while_starting_is_replaced, test_price_limit_starts_nothing, test_server_that_never_loads_is_deleted,
