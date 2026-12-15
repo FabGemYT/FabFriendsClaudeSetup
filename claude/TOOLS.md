@@ -913,7 +913,7 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   | `claude` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | everything, 99% of the time |
   | `claude-chrome` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | same, with the browser bridge on |
   | `claude-alt [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default Atomic Chat's Qwen 4 35B-A3B uncensored (Q4_K_M, 1M memory, repair add-on, 48 GB card); also `qwen38` (the video's), `qwen38-small`, `qwen38-huihui` | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
-  | `claude-alt studio` | a Telegram bot, no Claude in the loop: Qwen-Image 2.1 Uncensored Omni (images), Sulphur 3 = uncensored MiniMax H3 (clips with sound), in ComfyUI on the owner's own Runpod GPU | Runpod, per second, prepaid; $5 a day | The owner's private images and videos, from the owner's phone |
+  | `claude-alt studio` | a Telegram bot, no Claude in the loop, plain English: Qwen-Image 2.1 Uncensored Omni (pictures, photo edits), Sulphur 3 = uncensored MiniMax H3 (clips with sound, from words, a photo, two photos, or reference photos), in ComfyUI on the owner's own Runpod GPU | Runpod, per second, prepaid; $5 a day | The owner's private images and videos, from the owner's phone |
 
   **`claude-alt` (2026-12-12, the owner's decision; plan, sources and status in `hq/CLAUDE_ALT_PLAN.md`).**
   Other models inside this same harness, not through OpenRouter (The owner's call). Routes: `server` now;
@@ -1040,11 +1040,22 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served
     from the laptop (about 25 MB while waiting), so the laptop must be on. A second bot of its own
     (`STUDIO_TELEGRAM_BOT_TOKEN` and the owner's id `STUDIO_TELEGRAM_USER_ID` in `.env.local`), so it runs
-    beside a claude-alt phone session; only the owner's id is served. Text makes an image (chatrlabs
-    Qwen-Image 2.1 Uncensored Omni, BF16, the maker's 35-step workflow; `fast` is the maker's
-    8-step Turbo LoRA); `/video` makes a 5 to 15 second clip with stereo sound (Sulphur 3, an
-    uncensored MiniMax H3, the official ComfyUI H3 template at 20 steps; `fast` is its Turbo LoRA
-    at 6). Images arrive as a photo plus the PNG file; clips as H.264 MP4 at CRF 18, re-saved at
+    beside a claude-alt phone session; only the owner's id is served. Plain English, no option words
+    (plan step 6b, `understand()` and its "no accidents" test): words make a picture (chatrlabs
+    Qwen-Image 2.1 Uncensored Omni, BF16, the maker's 35-step workflow); "video", "clip",
+    "animate" or "make it move" make a 5 to 15 second clip with stereo sound (Sulphur 3, an
+    uncensored MiniMax H3, the official ComfyUI H3 template at 20 steps); shape and length come
+    from the owner's words ("vertical", "10 seconds"). Photos: one is edited, up to 4 are combined (the
+    maker's Turbo 8-step edit workflow, which keeps faces better than 35 steps in their
+    benchmark); a photo plus video words makes a clip that starts from it; two photos plus
+    "transition" or "from the first to the second" make a clip between them; 2 to 9 photos plus
+    video words make a reference video (Sulphur's `s3_ref2va`, the official R2V template, 20
+    steps), whose 42 GB model the GPU fetches through the lock's `/extra` only when the first
+    reference video asks. Replies to any picture, albums and photos sent without words all work;
+    "photo 1" becomes each model's own tag (`<image1>`, `<Picture 1>`). Photos go from Telegram
+    (getFile, 20 MB) straight to ComfyUI's upload through the lock; nothing is kept on the laptop.
+    The bot says what it understood at once. Images arrive as a photo plus the PNG file; clips as
+    H.264 MP4 at CRF 18, re-saved at
     CRF 28 from ComfyUI's cache when over Telegram's 50 MB. Personal use only: Qwen's licence is
     non-commercial, and MiniMax H3's covers use only outside the US, EU, UK and South Korea, so a
     video machine is deployed only to India, Japan, Canada, Australia, Iceland or Norway data

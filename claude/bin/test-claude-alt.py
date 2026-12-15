@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,11 @@ class Fake:
         self.comfy_die = False      # the machine dies while the job runs
         self.comfy_fail_state = None  # what a machine that cannot start reports
         self.video_big, self.video_small = 3000, 300
+        self.tg_files = {}          # file_id -> the bytes of a photo the owner "sent"
+        self.comfy_uploads = []     # (name, bytes): photos the studio sent to ComfyUI
+        self.extra_state = ""       # the lock's /extra: "" (not asked yet), downloading, ready, failed: ...
+        self.extra_polls = 0
+        self.extra_fail = False
 
 
 FAKE = Fake()
@@ -195,6 +201,10 @@ class Handler(BaseHTTPRequestHandler):
             reject = FAKE.tg_reject_after and any(c["method"] == FAKE.tg_reject_after for c in FAKE.tg_calls)
         if method == "getMe":
             return self._send(200, {"ok": True, "result": {"id": 1, "is_bot": True, "username": "TestStudioBot"}})
+        if method == "getFile":
+            if body.get("file_id") not in FAKE.tg_files:
+                return self._send(400, {"ok": False, "error_code": 400, "description": "Bad Request: invalid file_id"})
+            return self._send(200, {"ok": True, "result": {"file_id": body["file_id"], "file_path": f"photos/{body['file_id']}.jpg"}})
         if method == "getUpdates":
             if reject:
                 return self._send(401, {"ok": False, "error_code": 401, "description": "Unauthorized"})
@@ -227,6 +237,20 @@ class Handler(BaseHTTPRequestHandler):
                 FAKE.comfy_health += 1
                 ready = FAKE.comfy_health > FAKE.comfy_ready_after
             return self._send(200 if ready else 503, {"state": "ready" if ready else "downloading", "place": FAKE.place})
+        if path == "/upload/image":
+            m = re.search(rb'name="image"; filename="([^"]+)"\r\nContent-Type: [^\r]+\r\n\r\n(.*?)\r\n--', self.raw, re.S)
+            with FAKE.lock:
+                FAKE.comfy_uploads.append((m.group(1).decode(), m.group(2)))
+            return self._send(200, {"name": m.group(1).decode(), "subfolder": "", "type": "input"})
+        if path == "/extra":
+            with FAKE.lock:
+                if self.command == "POST" and (not FAKE.extra_state or FAKE.extra_state.startswith("failed")):
+                    FAKE.extra_state, FAKE.extra_polls = "downloading", 0
+                elif FAKE.extra_state == "downloading":
+                    FAKE.extra_polls += 1
+                    if FAKE.extra_polls >= 2:
+                        FAKE.extra_state = "failed: a reference model file did not download" if FAKE.extra_fail else "ready"
+                return self._send(200, {"state": FAKE.extra_state or "idle"})
         if path == "/prompt":
             if FAKE.comfy_refuse:
                 return self._send(400, {"error": {"message": "Prompt outputs failed validation"},
@@ -258,12 +282,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {pid: {"status": {"status_str": "success", "completed": True},
                                           "outputs": {"15" if video else "10": out}}})
         if path == "/view":
-            if "png" in query:
-                return self._send_bytes(200, b"\x89PNG\r\n\x1a\n" + b"\x00" * 900, "image/png")
             with FAKE.lock:
-                crf = FAKE.comfy_prompts[-1]["15"]["inputs"]["format.codec.encoding.crf"]
-            size = FAKE.video_big if crf < 28 else FAKE.video_small
-            return self._send_bytes(200, b"\x00\x00\x00\x18ftypmp42" + b"soun" + b"\x00" * size, "video/mp4")
+                graph = FAKE.comfy_prompts[-1]
+            size_of = next((n_["inputs"] for n_ in graph.values() if n_["class_type"] in ("EmptyLatentImage", "MiniMaxH3ImageToVideo",
+                                                                                          "MiniMaxH3ReferenceToVideo")), {})
+            w, h = size_of.get("width"), size_of.get("height")
+            if "png" in query:   # an edit takes its size from the photo: say 1024 x 1024
+                w, h = (w, h) if isinstance(w, int) else (1024, 1024)
+                return self._send_bytes(200, b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", w, h) + b"\x00" * 884, "image/png")
+            w, h = (w, h) if isinstance(w, int) else (1280, 736)   # a clip from a photo: the photo's shape
+            tkhd = struct.pack(">I", 92) + b"tkhd" + b"\x00" * 76 + struct.pack(">II", w << 16, h << 16)
+            size = FAKE.video_big if graph["15"]["inputs"]["format.codec.encoding.crf"] < 28 else FAKE.video_small
+            return self._send_bytes(200, b"\x00\x00\x00\x18ftypmp42" + tkhd + b"soun" + b"\x00" * size, "video/mp4")
         if path == "/interrupt":
             return self._send(200, {})
         return self._send(404, {"error": "no route"})
@@ -271,6 +301,10 @@ class Handler(BaseHTTPRequestHandler):
     # ---- Runpod v2 + Hugging Face + proxy health
     def do_GET(self):
         p = self.path
+        m = re.match(r"^/tg/file/bot([^/]+)/photos/(.+)\.jpg$", p)
+        if m:
+            data = FAKE.tg_files.get(m.group(2)) if m.group(1) == STUDIO_TOKEN else None
+            return self._send_bytes(200, data, "image/jpeg") if data is not None else self._send(404, {"ok": False})
         if p.startswith("/tg/"):
             self.raw = b""
             return self._tg({})
@@ -886,10 +920,27 @@ def test_delegate_end_to_end_commits_on_a_worktree_branch():
 
 # --------------------------------------------------------------------------- the studio
 
-def the owner's(text, uid=STUDIO_USER, chat_type="private", n=[0]):  # noqa: B006  (a running update id)
-    n[0] += 1
-    return {"update_id": n[0], "message": {"message_id": n[0], "from": {"id": uid}, "chat": {"id": uid, "type": chat_type},
-                                           "date": int(time.time()), "text": text}}
+UPDATE_ID = [0]
+
+
+def the owner's(text, uid=STUDIO_USER, chat_type="private", photo=None, doc=None, group=None, reply_to=None):
+    """A message from the owner: words, and optionally a photo (its file id), a file, an album id, a reply."""
+    UPDATE_ID[0] += 1
+    n = UPDATE_ID[0]
+    msg = {"message_id": n, "from": {"id": uid}, "chat": {"id": uid, "type": chat_type}, "date": int(time.time())}
+    if text is not None:
+        msg["caption" if photo or doc else "text"] = text
+    if photo:   # Telegram lists each photo in several sizes, the largest last
+        FAKE.tg_files.setdefault(photo, b"\xff\xd8\xff\xe0" + photo.encode() + b"\x00" * 500)
+        msg["photo"] = [{"file_id": photo + "-small", "width": 90, "height": 120, "file_size": 900},
+                        {"file_id": photo, "width": 960, "height": 1280, "file_size": 90000}]
+    if doc:
+        msg["document"] = doc
+    if group:
+        msg["media_group_id"] = group
+    if reply_to:
+        msg["reply_to_message"] = reply_to
+    return {"update_id": n, "message": msg}
 
 
 def new_studio(idle_min=10):
@@ -931,7 +982,7 @@ def test_studio_graphs_follow_the_makers_workflows():
           and vf["11"]["inputs"]["lora_name"] == ST.VID_TURBO and vf["15"]["inputs"]["format.codec.encoding.crf"] == 28.0
           and refs_ok(vf), "fast: the template's Turbo LoRA at 6 steps feeds both scheduler and guider")
     for kind, spec_ in ST.KINDS.items():
-        for dest, size, url in spec_["files"]:
+        for dest, size, url in spec_["files"] + spec_.get("extra", []):
             check(re.search(r"/resolve/[0-9a-f]{40}/", url) and size > 100_000_000, f"{kind}: {dest} pinned to a revision and a size")
     names = {d.split("/", 1)[1] for d, _, _ in ST.KINDS["image"]["files"]} | {d.split("/", 1)[1] for d, _, _ in ST.KINDS["video"]["files"]}
     used = {v_ for g in (full, fast, v, vf) for n in g.values() for v_ in n["inputs"].values() if str(v_).endswith(".safetensors")}
@@ -959,18 +1010,31 @@ def test_studio_machine_is_locked_pinned_and_placed():
     check("python3 main.py --listen 127.0.0.1 --port 8189" in script and "--disable-metadata" in script
           and script.rstrip().endswith("exit 6"), "ComfyUI only behind the lock, no prompt in saved files; when it ends the container ends")
     check(f"refs/tags/{ST.COMFYUI_VERSION}" in script and "-c /tmp/studio-constraints.txt" in script, "pinned ComfyUI, torch kept")
+    check("for try in 1 2 3; do install && exit 0" in script and "UV_HTTP_TIMEOUT=120" in script,
+          "the install is tried three times with long timeouts (a timed-out wheel failed a start on 16 Dec)")
+    check("cat > /tmp/studio-extra.sh" in script and f"diffusion_models/{ST.VID_REF_UNET}|40225730400|" in script
+          and script.index("cat > /tmp/studio-extra.sh") > script.index("curl") and vb["disk"] == 150,
+          "video: the reference model waits in a script the lock runs when asked; the disk has room for it")
+    ibs = ib["entrypoint"][2]
+    check("cat > /tmp/studio-extra.sh" not in ibs and ST.VID_REF_UNET not in ibs and ib["disk"] == 60, "images: no reference model")
     bash = shutil.which("bash")
     if bash:
-        check(subprocess.run([bash, "-n", "-c", script], capture_output=True).returncode == 0, "the start script parses")
+        def run_bash(text, *args, env=None):   # from a file: Windows hands bash only ~8,190 characters of a -c argument
+            path = TMP / "start.sh"
+            path.write_text(text, encoding="utf-8", newline="\n")
+            return subprocess.run([bash, *args, path.as_posix()], env=env, capture_output=True, text=True, timeout=30)
+        for name, text in (("video", script), ("image", ibs)):
+            parsed = run_bash(text, "-n")
+            check(parsed.returncode == 0, f"the {name} start script parses: {parsed.stderr}")
         env = dict(os.environ, STUDIO_PLACES=" ".join(ST.PLACES), STUDIO_KEY="k")
-        us = subprocess.run([bash, "-c", script], env=dict(env, RUNPOD_DC_ID="US-TX-3"), capture_output=True, text=True, timeout=30)
+        us = run_bash(script, env=dict(env, RUNPOD_DC_ID="US-TX-3"))
         check(us.returncode == 3 and "not allowed" in us.stderr, f"a US machine stops before anything: {us.returncode} {us.stderr}")
         head = script.split("# 2. The lock")[0]
         for dc in ("AP-IN-1", "CA-MTL-3", "EUR-IS-2"):
-            ok = subprocess.run([bash, "-c", head], env=dict(env, RUNPOD_DC_ID=dc), capture_output=True, text=True, timeout=30)
+            ok = run_bash(head, env=dict(env, RUNPOD_DC_ID=dc))
             check(ok.returncode == 0, f"{dc} is allowed: {ok.stderr}")
         for dc in ("EU-RO-1", "US-MO-1", ""):
-            bad = subprocess.run([bash, "-c", head], env=dict(env, RUNPOD_DC_ID=dc), capture_output=True, text=True, timeout=30)
+            bad = run_bash(head, env=dict(env, RUNPOD_DC_ID=dc))
             check(bad.returncode == 3, f"{dc or 'no data centre'} is refused")
 
 
@@ -984,8 +1048,10 @@ def test_studio_lock_needs_the_key_and_forwards():
     gate_port, comfy_port = free_port(), free_port()
     phase = TMP / "phase.txt"
     phase.write_text("downloading", encoding="utf-8")
+    extra_sh, extra_state = TMP / "extra.py", TMP / "extra-state.txt"   # on the machine: a bash script; here, Python
     gate = subprocess.Popen([sys.executable, "-c", ST.GATE_PY], env=dict(os.environ, STUDIO_KEY="sekret", STUDIO_GATE_PORT=str(gate_port),
-                            STUDIO_COMFY_PORT=str(comfy_port), STUDIO_PHASE_FILE=str(phase), RUNPOD_DC_ID="AP-IN-1"))
+                            STUDIO_COMFY_PORT=str(comfy_port), STUDIO_PHASE_FILE=str(phase), RUNPOD_DC_ID="AP-IN-1",
+                            STUDIO_EXTRA_SH=str(extra_sh), STUDIO_EXTRA_STATE=str(extra_state), STUDIO_EXTRA_RUN=sys.executable))
     big = os.urandom(2_000_000)
 
     class Comfy(BaseHTTPRequestHandler):
@@ -1011,10 +1077,10 @@ def test_studio_lock_needs_the_key_and_forwards():
 
     comfy = None
     try:
-        def get(path, key="sekret", data=None):
+        def get(path, key="sekret", data=None, ctype="application/json"):
             headers = {"Authorization": f"Bearer {key}"} if key else {}
             if data is not None:
-                headers["Content-Type"] = "application/json"
+                headers["Content-Type"] = ctype
             req = urllib.request.Request(f"http://127.0.0.1:{gate_port}{path}", data=data, headers=headers)
             try:
                 with urllib.request.urlopen(req, timeout=10) as r:
@@ -1039,6 +1105,25 @@ def test_studio_lock_needs_the_key_and_forwards():
         status, body = get("/view?filename=x.mp4&type=output")
         check(status == 200 and body == big, "a 2 MB file comes back whole")
         check(get("/view?filename=x.mp4", key=None)[0] == 401, "and never without the key")
+        form, ctype = ST.multipart({"type": "input"}, "image", big[:300_000], "p.jpg", "image/jpeg")
+        status, body = get("/upload/image", data=form, ctype=ctype)
+        check(status == 200 and body == form, "a photo upload goes through whole")
+        # reference video's files: fetched once, on the first request that asks, then "ready"
+        check(json.loads(get("/extra")[1])["state"] == "none" and get("/extra", key=None)[0] == 401,
+              "no reference script on this machine (images): none; and locked")
+        extra_sh.write_text(f"import time\ntime.sleep(0.3)\nopen({str(extra_state)!r}, 'w').write('ready')\n", encoding="utf-8")
+        check(json.loads(get("/extra")[1])["state"] == "idle", "not asked yet: idle, nothing started")
+        status, body = get("/extra", data=b"{}")
+        check(status == 200 and json.loads(body)["state"] == "downloading", f"asked: it starts: {body}")
+        check(json.loads(get("/extra", data=b"{}")[1])["state"] == "downloading", "asked again while it runs: not started twice")
+        for _ in range(50):
+            if json.loads(get("/extra")[1])["state"] == "ready":
+                break
+            time.sleep(0.1)
+        check(json.loads(get("/extra")[1])["state"] == "ready", "then ready")
+        extra_state.write_text("failed: a reference model file did not download", encoding="utf-8")
+        check(json.loads(get("/extra")[1])["state"].startswith("failed"), "a failure is reported")
+        check(json.loads(get("/extra", data=b"{}")[1])["state"] == "downloading", "and asking again retries it")
     finally:
         gate.kill()
         gate.wait()
@@ -1049,14 +1134,15 @@ def test_studio_lock_needs_the_key_and_forwards():
 def test_studio_image_job_end_to_end_then_idle_off():
     FAKE.gpus = [GPU_A40, GPU_A6000, GPU_A100_DC]
     st = new_studio()
-    st.handle(The owner's("tall a red fox in fresh snow"))
+    st.handle(The owner's("a vertical picture of a red fox in fresh snow"))
+    check("Got it: a vertical picture." in texts(), f"said back at once: {texts()}")
     check(st.work_once(0.5), "the job was queued and run")
     body = FAKE.created[0]
     check(len(FAKE.created) == 1 and body["gpu"]["id"] == "NVIDIA RTX A6000" and "dataCenterIds" not in body,
           f"one machine, the cheapest 48 GB card, any place: {body['gpu']}")
     g = FAKE.comfy_prompts[0]
-    check(g["4"]["inputs"]["prompt"] == "a red fox in fresh snow" and g["5"]["inputs"]["width"] == 768
-          and g["5"]["inputs"]["height"] == 1152 and g["8"]["inputs"]["steps"] == 35, "tall, full quality, the words after the options")
+    check(g["4"]["inputs"]["prompt"] == "a vertical picture of a red fox in fresh snow" and g["5"]["inputs"]["width"] == 768
+          and g["5"]["inputs"]["height"] == 1152 and g["8"]["inputs"]["steps"] == 35, "vertical, full quality, the owner's words as they are")
     photo, doc = sent("sendPhoto"), sent("sendDocument")
     check(photo and doc and photo[0]["photo"] == 908 and doc[0]["document"] == 908, f"a photo and the full file: {photo} {doc}")
     check("768×1152" in photo[0]["caption"] and "today $" in photo[0]["caption"], f"caption: {photo[0]['caption']}")
@@ -1093,7 +1179,7 @@ def test_studio_video_runs_only_in_allowed_places_and_asks_before_a_dearer_card(
     check(FAKE.created == [] and "No video GPU is free in the countries" in texts(), f"EU/US-only card: nothing started: {texts()}")
     FAKE.tg_calls.clear()
     FAKE.gpus = [GPU_PRO6000_EU, GPU_H100_IN]
-    st.handle(The owner's("/video fast a sailboat at sunset"))
+    st.handle(The owner's("/video a sailboat at sunset"))
     st.work_once(0.5)
     check(FAKE.created == [] and "Reply yes" in texts() and "4.39" in texts(), f"a $4.39 card waits for the owner's word: {texts()}")
     st.handle(The owner's("yes"))
@@ -1102,10 +1188,11 @@ def test_studio_video_runs_only_in_allowed_places_and_asks_before_a_dearer_card(
     check(body["gpu"]["id"] == "NVIDIA H100 80GB HBM3" and body["dataCenterIds"] == ["AP-IN-1"],
           f"the H100, only in India (not its EU-FR-1 stock): {body.get('dataCenterIds')}")
     g = FAKE.comfy_prompts[0]
-    check(g["11"]["class_type"] == "LoraLoaderModelOnly" and g["5"]["inputs"]["length"] == 124, "fast, 5 seconds by default")
+    check("11" not in g and g["8"]["inputs"]["steps"] == 20 and g["5"]["inputs"]["length"] == 124,
+          "always full quality, 5 seconds by default")
     vid = sent("sendVideo")
-    check(vid and vid[0]["video"] == 3016 and vid[0]["duration"] == "5" and vid[0]["supports_streaming"] == "true",
-          f"the clip arrives as a streamable video: {vid}")
+    check(vid and vid[0]["video"] == 3108 and vid[0]["duration"] == "5" and vid[0]["supports_streaming"] == "true"
+          and (vid[0]["width"], vid[0]["height"]) == ("1344", "768"), f"the clip arrives as a streamable video, its size read from it: {vid}")
     st.stop(final=False)
     check(FAKE.pods == {} and "Stopped" in texts(), "/stop deletes it")
     ok, _ = CA.pick_gpus(CA.Runpod("k"), 80, 3.0, ST.PLACES)
@@ -1123,14 +1210,14 @@ def test_studio_big_clip_is_made_smaller_without_generating_again():
     ST.MAX_UPLOAD = 1000
     try:
         st = new_studio()
-        st.handle(The owner's("/video tall a dancer in the rain"))
+        st.handle(The owner's("/video vertical a dancer in the rain"))
         st.work_once(0.5)
         first, second = FAKE.comfy_prompts
         check(first["15"]["inputs"]["format.codec.encoding.crf"] == 18.0 and second["15"]["inputs"]["format.codec.encoding.crf"] == 28.0,
               "re-saved at CRF 28")
         check({k: v for k, v in first.items() if k != "15"} == {k: v for k, v in second.items() if k != "15"},
               "everything else identical (same seed), so ComfyUI reuses what it made")
-        check(sent("sendVideo") and sent("sendVideo")[0]["video"] == 316 and first["5"]["inputs"]["width"] == 768,
+        check(sent("sendVideo") and sent("sendVideo")[0]["video"] == 408 and first["5"]["inputs"]["width"] == 768,
               "the smaller clip is sent")
         FAKE.video_small = 5000
         st.handle(The owner's("/video another one"))
@@ -1191,11 +1278,17 @@ def test_studio_a_machine_that_cannot_start_is_not_retried():
     check(len(FAKE.created) == 1 + CA.MAX_MACHINES and FAKE.pods == {},
           f"a download failure may be the network: the next cards are tried, then it stops: {len(FAKE.created)}")
     check("could be made ready" in texts(), f"and says so: {texts()[-300:]}")
+    FAKE.comfy_fail_state = ("failed: ComfyUI did not install:   cause: error sending request for url (https://pypi.nvidia.com/"
+                             "nvidia-cuda-nvrtc-cu12/...whl)   cause: operation timed out")   # seen live on 16 Dec
+    st.handle(The owner's("a lighthouse"))
+    st.work_once(0.5)
+    check(len(FAKE.created) == 1 + 2 * CA.MAX_MACHINES and FAKE.pods == {},
+          f"an install that failed on the network is that machine's connection: the next cards are tried: {len(FAKE.created)}")
 
 
 def test_studio_command_runs_from_any_folder_and_cleans_up():
     FAKE.gpus = [GPU_A40]
-    FAKE.tg_updates = [the owner's("fast a quick test image")]
+    FAKE.tg_updates = [the owner's("a quick test image")]
     FAKE.tg_reject_after = "sendDocument"    # once the image is delivered, Telegram "revokes" the token
     folder = TMP / "anywhere"
     folder.mkdir(exist_ok=True)
@@ -1207,9 +1300,232 @@ def test_studio_command_runs_from_any_folder_and_cleans_up():
     check(sent("setMyCommands") and "Studio is on" in texts() and sent("sendPhoto") and "Studio is off" in texts(),
           f"menu, hello, the image, goodbye: {texts()[-500:]}")
     check(FAKE.pods == {} and len(FAKE.created) == 1, "the GPU is gone after")
-    check(FAKE.comfy_prompts[0]["8"]["inputs"]["steps"] == 8, "fast reached the graph")
+    check(FAKE.comfy_prompts[0]["8"]["inputs"]["steps"] == 35, "full quality reached the graph")
     no_key = run_alt("studio", cwd=folder, timeout=30, extra_env={"STUDIO_TELEGRAM_BOT_TOKEN": "", "STUDIO_TELEGRAM_USER_ID": ""})
     check(no_key.returncode != 0 and "STUDIO_TELEGRAM_BOT_TOKEN" in (no_key.stdout + no_key.stderr), "a missing token is named")
+
+
+def test_studio_plain_english_is_understood_without_accidents():
+    u = ST.understand
+    for text in ("a lighthouse in a storm", "a tall building at night", "a video game character", "clip art of a cat",
+                 "a girl with a hair clip", "a movie poster for a horror film", "me holding a video camera",
+                 "Times Square at night", "a wide shot of a canyon", "an animated style fox", "a story about a dragon",
+                 "a fishing reel on a dock", "a shirt with vertical stripes", "a second photo of the cat", "a 20s flapper dress"):
+        kind, seconds, shape, transition, capped = u(text)
+        check(kind == "image" and shape is None and seconds == 5 and not capped, f"no accident: {text!r} -> {u(text)}")
+    table = {"a video of a sailboat": ("video", 5, None), "animate this": ("video", 5, None),
+             "make it move": ("video", 5, None), "bring it to life": ("video", 5, None), "a gif of a dancing cat": ("video", 5, None),
+             "make a 10 second vertical video of a sailboat": ("video", 10, "tall"),
+             "a clip of me dancing, 15 sec": ("video", 15, None), "a ten-second clip of rain": ("video", 10, None),
+             "an 80s style video": ("video", 5, None), "a 1990s music video, 12s": ("video", 12, None),
+             "a tiktok video of me": ("video", 5, "tall"), "youtube shorts video of a dog": ("video", 5, "tall"),
+             "horizontal video of a city": ("video", 5, "wide"), "for my reel, a video of a cat": ("video", 5, "tall"),
+             "instagram story of me": ("image", 5, "tall"), "a square photo of a cat": ("image", 5, "square"),
+             "make it square": ("image", 5, "square"), "a portrait of an old man": ("image", 5, "tall"),
+             "a landscape with mountains": ("image", 5, "wide"), "a 9:16 picture of a tree": ("image", 5, "tall"),
+             "a 16:9 shot of a road": ("image", 5, "wide"), "a youtube video thumbnail of a cat": ("image", 5, "wide")}
+    for text, want in table.items():
+        check(u(text)[:3] == want, f"{text!r}: {u(text)[:3]} != {want}")
+    check(u("a 1 minute video of waves")[1:] == (15, None, False, True), "a minute: 15 seconds, and the owner is told")
+    check(u("a lighthouse", force="video")[0] == "video" and u("a video of a cat", force="image")[0] == "image", "/video, /image win")
+    for text in ("a video that goes from the first photo to the second", "make a transition video", "the owner turns into a wolf, video",
+                 "morph between them", "start with the first photo and end on the second"):
+        check(u(text)[3], f"transition: {text!r}")
+    check(not u("a video of us dancing in these clothes")[3], "no transition words: not a transition")
+    name = ST.name_photos
+    check(name("put the man from photo 1 in the room from the second picture", 2, False)
+          == "put the man from <image1> in the room from <image2>", "Qwen-Image 2.1's own tags for the photos")
+    check(name("the woman in the first photo wears the last pic", 3, True) == "the woman in <Picture 1> wears <Picture 3>",
+          "the video model's tags")
+    check(name("photo 3 and <Picture 2>", 2, True) == "photo 3 and <Picture 2>"
+          and name("<image1> and image 2", 2, False) == "<image1> and <image2>", "a photo the owner didn't send, and a tag the owner wrote, stay")
+
+
+def test_studio_photo_graphs_follow_the_makers_workflows():
+    e = ST.edit_graph("put the man from <image1> in the room from <image2>", ["a.jpg", "b.png"], 5)
+    k = e["8"]["inputs"]
+    check((k["steps"], k["cfg"], k["sampler_name"], k["scheduler"]) == (8, 1.0, "euler", "simple")
+          and e["11"]["class_type"] == "LoraLoaderModelOnly" and e["11"]["inputs"]["lora_name"] == ST.IMG_TURBO
+          and e["6"]["inputs"]["model"] == ["11", 0], "chatrlabs' Turbo 8-step edit workflow: LoRA before the cache, 8 steps, CFG 1")
+    enc = e["4"]["inputs"]
+    check(enc["images.image_1"] == ["40", 0] and enc["images.image_2"] == ["41", 0] and "images.image_3" not in enc
+          and enc["vae"] == ["3", 0] and enc["resolution"] == 1024 and enc["negative_prompt"] == "",
+          "the photos are <image1> and <image2>, with the VAE, as in the maker's workflow")
+    check(e["30"]["inputs"]["image"] == "a.jpg" and e["41"]["inputs"] == {"image": ["31", 0], "alpha": ["31", 1]}
+          and e["12"]["inputs"]["image"] == ["30", 0], "each photo loaded and joined with its alpha; the size comes from photo 1")
+    check(e["5"]["inputs"]["width"] == ["13", 1] and e["7"]["inputs"]["height"] == ["14", 1]
+          and e["13"]["inputs"]["expression"] == ST.EDIT_WIDTH and refs_ok(e), "photo 1's shape at about 1 MP; links resolve")
+    v = ST.video_graph("<Picture 1> waves", None, None, 124, 3, first="a.jpg")
+    i = v["5"]["inputs"]
+    check(i["first_frame"] == ["20", 0] and i["width"] == ["31", 0] and i["height"] == ["31", 1] and "last_frame" not in i
+          and v["30"]["inputs"] == {"image": ["20", 0], "upscale_method": "nearest-exact", "megapixels": 0.9, "resolution_steps": 32}
+          and v["1"]["inputs"]["unet_name"] == ST.VID_UNET and v["8"]["inputs"]["steps"] == 20 and refs_ok(v),
+          "photo to video: the photo whole, the canvas in its shape at 0.9 MP (the template's helper)")
+    b = ST.video_graph("x", None, None, 124, 3, first="a.jpg", last="b.jpg")
+    check(b["5"]["inputs"]["last_frame"] == ["21", 0] and b["21"]["inputs"]["image"] == "b.jpg" and refs_ok(b), "first and last frame")
+    r = ST.video_graph("Use <Picture 1>, <Picture 2> and <Picture 3> as references. x", 1344, 768, 124, 3, refs=["a.jpg", "b.jpg", "c.jpg"])
+    ri = r["5"]["inputs"]
+    check(r["5"]["class_type"] == "MiniMaxH3ReferenceToVideo" and ri["ref_images.ref_image_0"] == ["20", 0]
+          and ri["ref_images.ref_image_2"] == ["22", 0] and ri["ref_image_size"] == "match" and ri["audio_vae"] == ["4", 0]
+          and (ri["width"], ri["height"], ri["length"]) == (1344, 768, 124), "the R2V template's node; ref_image_0 is <Picture 1>")
+    check(r["1"]["inputs"]["unet_name"] == ST.VID_REF_UNET and r["8"]["inputs"]["steps"] == 20 and "11" not in r
+          and r["7"]["inputs"]["sampler_name"] == "res_multistep" and refs_ok(r), "Sulphur's reference model, 20 steps, no speed LoRA")
+    rf = ST.video_graph("x", 1344, 768, 124, 3, fast=True, refs=["a.jpg", "b.jpg"])
+    check(rf["11"]["inputs"]["lora_name"] == ST.VID_REF_TURBO and rf["8"]["inputs"]["steps"] == 4 and refs_ok(rf),
+          "tests only: the template's own 4-step speed LoRA")
+    names = {d.split("/", 1)[1] for d, _, _ in ST.KINDS["image"]["files"] + ST.KINDS["video"]["files"] + ST.KINDS["video"]["extra"]}
+    used = {v_ for g in (e, v, b, r, rf) for n_ in g.values() for v_ in n_["inputs"].values() if str(v_).endswith(".safetensors")}
+    check(used <= names, f"every model file a graph loads is downloaded: {used - names}")
+    png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I4sII", 13, b"IHDR", 832, 1216) + b"\x00" * 20
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + struct.pack(">I", 92) + b"tkhd" + b"\x00" * 76 + struct.pack(">II", 0, 0) \
+        + struct.pack(">I", 92) + b"tkhd" + b"\x00" * 76 + struct.pack(">II", 1280 << 16, 736 << 16)
+    check(ST.png_size(png) == (832, 1216) and ST.mp4_size(mp4) == (1280, 736) and ST.mp4_size(b"junk") is None,
+          "sizes read from the files (the sound track's empty one skipped)")
+
+
+def test_studio_photo_edit_end_to_end():
+    FAKE.gpus = [GPU_A40]
+    st = new_studio()
+    st.handle(The owner's("make it night, add rain, keep the owner's face", photo="selfie"))
+    check("Got it: changing your photo." in texts(), f"said back at once: {texts()}")
+    check(st.work_once(0.5), "queued and run")
+    check([c["file_id"] for c in sent("getFile")] == ["selfie"], "the largest size of the owner's photo is fetched from Telegram")
+    check(len(FAKE.comfy_uploads) == 1 and FAKE.comfy_uploads[0][1] == FAKE.tg_files["selfie"]
+          and FAKE.comfy_uploads[0][0].endswith(".jpg"), "the photo reaches the GPU unchanged")
+    g = FAKE.comfy_prompts[0]
+    check(g["4"]["class_type"] == "TextEncodeQwenImage21" and g["30"]["inputs"]["image"] == FAKE.comfy_uploads[0][0]
+          and g["4"]["inputs"]["prompt"] == "make it night, add rain, keep the owner's face" and g["8"]["inputs"]["steps"] == 8,
+          "the maker's edit workflow on the owner's photo, the owner's words as they are")
+    photo = sent("sendPhoto")
+    check(photo and "1024×1024" in photo[0]["caption"] and sent("sendDocument"), f"the picture, its real size, and the file: {photo}")
+    on_disk = b" ".join(p_.read_bytes() for p_ in (TMP / ".claude" / "state").rglob("*") if p_.is_file())
+    check(b"night" not in on_disk and FAKE.tg_files["selfie"] not in on_disk and b"selfie" not in on_disk,
+          "neither the owner's words nor the owner's photo are written to the laptop")
+    st.stop(final=True)
+
+
+def test_studio_albums_replies_and_waiting_photos():
+    FAKE.gpus = [GPU_A40]
+    st = new_studio()
+    st.handle(The owner's("put the man from photo 1 in the jacket from photo 2", photo="man", group="g1"))
+    st.handle(The owner's(None, photo="jacket", group="g1"))
+    check(st.jobs.qsize() == 0 and not sent("sendMessage"), "nothing yet while the album arrives")
+    st.flush_albums(now=time.time() + ST.ALBUM_SEC + 0.1)
+    check("one picture from your 2 photos" in texts() and st.jobs.qsize() == 1, f"one job for the album: {texts()}")
+    st.work_once(0.5)
+    g = FAKE.comfy_prompts[-1]
+    check(g["4"]["inputs"]["prompt"] == "put the man from <image1> in the jacket from <image2>" and "images.image_2" in g["4"]["inputs"]
+          and [u_[1] for u_ in FAKE.comfy_uploads] == [FAKE.tg_files["man"], FAKE.tg_files["jacket"]],
+          "both photos, in order, named as the model names them")
+    st.handle(The owner's("make the jacket red", reply_to=the owner's(None, photo="jacket", group="g1")["message"]))
+    check(texts().endswith("one picture from your 2 photos."), f"a reply to one photo of an album means the album: {texts()[-120:]}")
+    st.work_once(0.5)
+    FAKE.tg_files["botpic"] = b"\x89PNG-the-bot's-picture" + b"\x00" * 100
+    bot_pic = {"message_id": 999, "from": {"id": 1, "is_bot": True}, "photo": [{"file_id": "botpic", "width": 1024, "height": 1024}]}
+    st.handle(The owner's("add a hat", reply_to=bot_pic))
+    check(texts().endswith("changing your photo."), "a reply to the bot's own picture edits that picture")
+    st.work_once(0.5)
+    check(FAKE.comfy_uploads[-1][1] == FAKE.tg_files["botpic"], "the picture the owner replied to was the one used")
+    st.handle(The owner's(None, photo="p1"))
+    check("What should I do with this photo?" in texts(), "a photo with no words: asked")
+    st.handle(The owner's(None, photo="p2"))
+    check("Got 2 photos" in texts(), "a second one adds up")
+    st.handle(The owner's("/status"))
+    check("Photos waiting for your words: 2" in texts() and st.waiting, "status shows them; a command leaves them waiting")
+    st.handle(The owner's("put them side by side"))
+    check(texts().endswith("one picture from your 2 photos.") and st.waiting is None, "the owner's next words apply to them")
+    st.work_once(0.5)
+    check([u_[1] for u_ in FAKE.comfy_uploads[-2:]] == [FAKE.tg_files["p1"], FAKE.tg_files["p2"]], "those two photos were used")
+    st.handle(The owner's(None, photo="p3"))
+    st.handle(The owner's("cancel"))
+    check("dropped those photos" in texts() and st.waiting is None, "cancel drops them")
+    st.handle(The owner's("a red fox"))
+    st.work_once(0.5)
+    check(texts().count("a square picture.") == 1 and "30" not in FAKE.comfy_prompts[-1], "then plain words make a plain picture")
+    st.waiting = {"photos": [{"file_id": "old", "mime": "image/jpeg"}], "at": time.time() - 16 * 60}
+    st.handle(The owner's("a blue fox"))
+    check(st.jobs.get_nowait().photos == [], "photos left waiting over 15 minutes are not used")
+    for i in range(5):
+        st.handle(The owner's("combine these" if i == 0 else None, photo=f"m{i}", group="g5"))
+    st.flush_albums(now=time.time() + 5)
+    check("up to 4 photos, and there are 5" in texts(), "5 photos for one picture: the limit is said")
+    st.handle(The owner's("make it night", doc={"file_id": "h1", "mime_type": "image/heic", "file_size": 2_000_000}))
+    check("Send it as a photo (not as a file)" in texts(), "a HEIC file: send it as a photo")
+    st.handle(The owner's("make it night", doc={"file_id": "big", "mime_type": "image/png", "file_size": 30_000_000}))
+    check("over 20 MB" in texts(), "a file over Telegram's 20 MB for bots")
+    st.handle(The owner's("make it longer", reply_to={"message_id": 5, "video": {"file_id": "v1"}}))
+    check("I can't change a video" in texts(), "a reply to a clip is explained")
+    FAKE.tg_files["png1"] = b"\x89PNG-a-file" + b"\x00" * 50
+    st.handle(The owner's("make it night", doc={"file_id": "png1", "mime_type": "image/png", "file_size": 60}))
+    check(st.jobs.qsize() == 1, "a PNG sent as a file is fine; none of the problems above queued anything")
+    st.work_once(0.5)
+    check(FAKE.comfy_uploads[-1][0].endswith(".png") and FAKE.comfy_uploads[-1][1] == FAKE.tg_files["png1"], "kept as a PNG")
+    st.stop(final=True)
+
+
+def test_studio_photo_videos_and_reference_video():
+    FAKE.gpus = [GPU_A100_DC]
+    st = new_studio()
+    st.handle(The owner's("make it a 10 second vertical video, she turns and smiles", photo="woman"))
+    check(texts().endswith("a 10-second video with sound, starting from your photo. It keeps your photo's shape."),
+          f"said back: {texts()}")
+    st.work_once(0.5)
+    g = FAKE.comfy_prompts[-1]
+    check(g["5"]["class_type"] == "MiniMaxH3ImageToVideo" and g["5"]["inputs"]["first_frame"] == ["20", 0]
+          and g["5"]["inputs"]["length"] == 243 and g["20"]["inputs"]["image"] == FAKE.comfy_uploads[-1][0], "photo to video, 10 s")
+    vid = sent("sendVideo")[-1]
+    check((vid["width"], vid["height"], vid["duration"]) == ("1280", "736", "10") and "1280×736" in vid["caption"],
+          f"the clip's own size: {vid}")
+    st.handle(The owner's("a video that goes from the first photo to the second", photo="a", group="g2"))
+    st.handle(The owner's(None, photo="b", group="g2"))
+    st.flush_albums(now=time.time() + 5)
+    check(texts().endswith("from your first photo to your second."), "transition words with 2 photos: from one to the other")
+    st.work_once(0.5)
+    g = FAKE.comfy_prompts[-1]
+    check(g["5"]["inputs"]["last_frame"] == ["21", 0] and g["21"]["inputs"]["image"] == FAKE.comfy_uploads[-1][0], "photo 2 ends it")
+    FAKE.tg_calls.clear()
+    st.handle(The owner's("a video of me from photo 1 dancing on a beach in the outfit from photo 2", photo="me", group="g3"))
+    st.handle(The owner's(None, photo="outfit", group="g3"))
+    st.flush_albums(now=time.time() + 5)
+    check("a 5-second horizontal video with sound, with the people and things in your 2 photos" in texts(), f"reference: {texts()}")
+    st.work_once(0.5)
+    check("Getting the reference-video model onto the GPU" in texts() and "Reference-video model ready" in texts()
+          and texts().index("Reference-video model ready") < texts().index("Making it now"), f"the first one waits for its model: {texts()}")
+    g = FAKE.comfy_prompts[-1]
+    check(g["5"]["class_type"] == "MiniMaxH3ReferenceToVideo" and g["1"]["inputs"]["unet_name"] == ST.VID_REF_UNET
+          and g["5"]["inputs"]["prompt"] == "a video of me from <Picture 1> dancing on a beach in the outfit from <Picture 2>"
+          and g["8"]["inputs"]["steps"] == 20 and (g["5"]["inputs"]["width"], g["5"]["inputs"]["height"]) == (1344, 768),
+          "Sulphur's reference model; the owner's words with the model's tags; horizontal unless the owner says")
+    for i in range(3):
+        st.handle(The owner's("a vertical video of us dancing at a party" if i == 0 else None, photo=f"x{i}", group="g4"))
+    st.flush_albums(now=time.time() + 5)
+    st.work_once(0.5)
+    g = FAKE.comfy_prompts[-1]
+    check(g["5"]["inputs"]["prompt"].startswith("Use <Picture 1>, <Picture 2> and <Picture 3> as references. a vertical video")
+          and g["5"]["inputs"]["width"] == 768 and texts().count("Getting the reference-video model") == 1,
+          "fetched once per GPU; words naming no photo get the template's reference line; vertical when the owner says")
+    st.stop(final=False)
+    FAKE.extra_state, FAKE.extra_fail = "", True
+    st.handle(The owner's("a video of us at a party", photo="y1", group="g6"))
+    st.handle(The owner's(None, photo="y2", group="g6"))
+    st.flush_albums(now=time.time() + 5)
+    st.work_once(0.5)
+    check("didn't download (a reference model file did not download)" in texts() and st.servers.get("video"),
+          f"a failed download is told and the GPU stays for other jobs: {texts()[-300:]}")
+    st.stop(final=True)
+    check(FAKE.pods == {}, "every GPU deleted")
+
+
+def test_studio_album_arrives_through_the_poller():
+    FAKE.gpus = [GPU_A40]
+    st = new_studio()
+    FAKE.tg_updates = [the owner's("make them black and white", photo="q1", group="g7"), the owner's(None, photo="q2", group="g7")]
+    offset = st.poll_once(None)
+    check(st.albums_open and st.jobs.qsize() == 0, "first poll: the album is collected, not acted on")
+    time.sleep(ST.ALBUM_SEC + 0.1)
+    st.poll_once(offset)
+    check(st.jobs.qsize() == 1 and not st.albums_open, "a later poll hands the whole album over as one job")
+    check([c.get("timeout") for c in sent("getUpdates") if c.get("limit") != 1][-1] == 1, "while collecting, polls are short")
 
 
 if __name__ == "__main__":
@@ -1232,7 +1548,10 @@ if __name__ == "__main__":
                test_studio_video_runs_only_in_allowed_places_and_asks_before_a_dearer_card,
                test_studio_big_clip_is_made_smaller_without_generating_again, test_studio_limit_status_and_errors,
                test_studio_a_machine_that_cannot_start_is_not_retried,
-               test_studio_command_runs_from_any_folder_and_cleans_up):
+               test_studio_command_runs_from_any_folder_and_cleans_up,
+               test_studio_plain_english_is_understood_without_accidents, test_studio_photo_graphs_follow_the_makers_workflows,
+               test_studio_photo_edit_end_to_end, test_studio_albums_replies_and_waiting_photos,
+               test_studio_photo_videos_and_reference_video, test_studio_album_arrives_through_the_poller):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)
     SERVER.shutdown()
