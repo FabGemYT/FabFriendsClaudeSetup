@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Tests for claude-alt.py. No account, no money: a fake Runpod API, a fake Hugging Face API
-and a fake llama.cpp server all run on 127.0.0.1. The end-to-end cases run the REAL `claude`
-binary against the fakes, so they prove what Claude Code actually sends.
+"""Tests for claude-alt.py and claude-alt-studio.py. No account, no money: a fake Runpod API, a
+fake Hugging Face API, a fake llama.cpp server, a fake Telegram Bot API and a fake ComfyUI all
+run on 127.0.0.1. The end-to-end cases run the REAL `claude` binary against the fakes, so they
+prove what Claude Code actually sends; the studio's lock runs as the real script.
 
 Run:  py -3 ~/.claude/bin/test-claude-alt.py      (about a minute; prints PASS/FAIL per case)
 """
@@ -10,10 +11,12 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import urllib.error
 import urllib.request
@@ -35,6 +38,19 @@ GPU_MI300 = {"id": "AMD Instinct MI300X", "name": "MI300X", "manufacturer": "AMD
              "secure": True, "community": False, "price": {"secure": 0.10}, "availability": "HIGH"}
 GPU_GONE = {"id": "NVIDIA L40S", "name": "L40S", "manufacturer": "NVIDIA", "memory": 48,
             "secure": True, "community": True, "price": {"secure": 1.09, "community": 0.10}, "availability": "NONE"}
+# Studio video cards, with the data centres the v2 catalog lists for them (shape measured 15 Dec).
+GPU_A100_DC = {"id": "NVIDIA A100 80GB PCIe", "name": "A100 80GB PCIe", "manufacturer": "NVIDIA", "memory": 80,
+               "secure": True, "community": False, "price": {"secure": 2.09}, "availability": "LOW",
+               "dataCenters": [{"id": "CA-MTL-3", "availability": "LOW"}, {"id": "EU-RO-1", "availability": "LOW"},
+                               {"id": "US-MO-1", "availability": "LOW"}, {"id": "AP-JP-1", "availability": "NONE"}]}
+GPU_H100_IN = {"id": "NVIDIA H100 80GB HBM3", "name": "H100 SXM", "manufacturer": "NVIDIA", "memory": 80,
+               "secure": True, "community": False, "price": {"secure": 4.39}, "availability": "HIGH",
+               "dataCenters": [{"id": "AP-IN-1", "availability": "LOW"}, {"id": "EU-FR-1", "availability": "LOW"}]}
+GPU_PRO6000_EU = {"id": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "name": "RTX PRO 6000", "manufacturer": "NVIDIA",
+                  "memory": 96, "secure": True, "community": False, "price": {"secure": 2.19}, "availability": "LOW",
+                  "dataCenters": [{"id": "EU-CZ-1", "availability": "LOW"}, {"id": "US-NE-1", "availability": "LOW"}]}
+STUDIO_TOKEN = "123456:TEST-studio-token"
+STUDIO_USER = 424242
 
 
 class Fake:
@@ -61,6 +77,21 @@ class Fake:
                          {"path": "Model-Q6_K-00001-of-00002.gguf", "size": 30_000_000_000},
                          {"path": "Model-Q6_K-00002-of-00002.gguf", "size": 25_000_000_000},
                          {"path": "mmproj-Model-F16.gguf", "size": 1_000_000_000}]
+        # the studio: fake Telegram and fake ComfyUI behind the lock
+        self.tg_updates = []        # what Telegram holds for the bot
+        self.tg_calls = []          # every Bot API call the studio made: method + fields (+ file sizes)
+        self.tg_forbidden = False   # the owner has not pressed Start yet
+        self.tg_reject_after = None  # a Bot API method; once called, getUpdates answers 401
+        self.place = "CA-MTL-3"     # the data centre the machine reports
+        self.comfy_ready_after = 1
+        self.comfy_health = 0
+        self.comfy_prompts = []
+        self.comfy_polls = {}
+        self.comfy_refuse = False
+        self.comfy_error = False
+        self.comfy_die = False      # the machine dies while the job runs
+        self.comfy_fail_state = None  # what a machine that cannot start reports
+        self.video_big, self.video_small = 3000, 300
 
 
 FAKE = Fake()
@@ -133,14 +164,119 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         n = int(self.headers.get("content-length") or 0)
+        self.raw = self.rfile.read(n) if n else b""
         try:
-            return json.loads(self.rfile.read(n) or b"{}")
+            return json.loads(self.raw or b"{}")
         except ValueError:
             return {}
+
+    def _send_bytes(self, code, data, ctype):
+        self.send_response(code)
+        self.send_header("content-type", ctype)
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ---- the studio's two outside worlds: Telegram's Bot API and ComfyUI behind the lock
+    def _tg(self, body):
+        m = re.match(r"^/tg/bot([^/]+)/(\w+)", self.path)
+        token, method = m.group(1), m.group(2)
+        if token != STUDIO_TOKEN:
+            return self._send(401, {"ok": False, "error_code": 401, "description": "Unauthorized"})
+        rec = {"method": method}
+        if (self.headers.get("content-type") or "").startswith("multipart/form-data"):
+            for name, filename, value in re.findall(rb'name="([^"]+)"(?:; filename="([^"]*)")?\r\n(?:Content-Type: [^\r]+\r\n)?\r\n(.*?)\r\n--',
+                                                    self.raw, re.S):
+                rec[name.decode()] = len(value) if filename else value.decode("utf-8")
+        else:
+            rec.update(body)
+        with FAKE.lock:
+            FAKE.tg_calls.append(rec)
+            reject = FAKE.tg_reject_after and any(c["method"] == FAKE.tg_reject_after for c in FAKE.tg_calls)
+        if method == "getMe":
+            return self._send(200, {"ok": True, "result": {"id": 1, "is_bot": True, "username": "TestStudioBot"}})
+        if method == "getUpdates":
+            if reject:
+                return self._send(401, {"ok": False, "error_code": 401, "description": "Unauthorized"})
+            with FAKE.lock:
+                if body.get("offset"):
+                    FAKE.tg_updates = [u for u in FAKE.tg_updates if u["update_id"] >= body["offset"]]
+                ups = FAKE.tg_updates[: body.get("limit") or 100]
+            if not ups and body.get("timeout"):
+                time.sleep(0.1)
+            return self._send(200, {"ok": True, "result": ups})
+        if method == "sendMessage" and FAKE.tg_forbidden:
+            return self._send(403, {"ok": False, "error_code": 403, "description": "Forbidden: bot can't initiate conversation"})
+        return self._send(200, {"ok": True, "result": {"message_id": len(FAKE.tg_calls)}})
+
+    def _comfy(self, pod, path, query, body):
+        if (self.headers.get("user-agent") or "").startswith("Python-urllib"):
+            return self._send(403, {"error": "error code: 1010"})
+        with FAKE.lock:
+            rec = FAKE.pods.get(pod)
+            n = int(pod[3:]) - 1
+            key = ((FAKE.created[n] if n < len(FAKE.created) else {}).get("env") or {}).get("STUDIO_KEY")
+        if not rec or rec.get("status") != "RUNNING":
+            return self._send(502, {"error": "no listener"})
+        if self.headers.get("authorization") != f"Bearer {key}":
+            return self._send(401, {"error": "locked"})
+        if path == "/health":
+            if FAKE.comfy_fail_state:
+                return self._send(503, {"state": FAKE.comfy_fail_state, "place": FAKE.place})
+            with FAKE.lock:
+                FAKE.comfy_health += 1
+                ready = FAKE.comfy_health > FAKE.comfy_ready_after
+            return self._send(200 if ready else 503, {"state": "ready" if ready else "downloading", "place": FAKE.place})
+        if path == "/prompt":
+            if FAKE.comfy_refuse:
+                return self._send(400, {"error": {"message": "Prompt outputs failed validation"},
+                                        "node_errors": {"15": {"errors": [{"message": "Value not in list"}]}}})
+            with FAKE.lock:
+                FAKE.comfy_prompts.append(body["prompt"])
+                pid = f"p{len(FAKE.comfy_prompts)}"
+                FAKE.comfy_polls[pid] = 0
+            return self._send(200, {"prompt_id": pid, "number": len(FAKE.comfy_prompts), "node_errors": {}})
+        m = re.match(r"^/history/(p\d+)$", path)
+        if m:
+            pid = m.group(1)
+            with FAKE.lock:
+                FAKE.comfy_polls[pid] += 1
+                polls = FAKE.comfy_polls[pid]
+                graph = FAKE.comfy_prompts[int(pid[1:]) - 1]
+                if FAKE.comfy_die:
+                    rec["status"] = "EXITED"
+            if FAKE.comfy_die:
+                return self._send(502, {"error": "no listener"})
+            if FAKE.comfy_error:
+                return self._send(200, {pid: {"status": {"status_str": "error", "completed": False, "messages": [
+                    ["execution_error", {"exception_message": "CUDA out of memory.\nTried to allocate 2 GiB"}]]}, "outputs": {}}})
+            if polls < 2:
+                return self._send(200, {})
+            video = any(n_["class_type"] == "SaveVideo" for n_ in graph.values())
+            out = {"images": [{"filename": "studio_00001_." + ("mp4" if video else "png"), "subfolder": "studio",
+                               "type": "output"}]}
+            return self._send(200, {pid: {"status": {"status_str": "success", "completed": True},
+                                          "outputs": {"15" if video else "10": out}}})
+        if path == "/view":
+            if "png" in query:
+                return self._send_bytes(200, b"\x89PNG\r\n\x1a\n" + b"\x00" * 900, "image/png")
+            with FAKE.lock:
+                crf = FAKE.comfy_prompts[-1]["15"]["inputs"]["format.codec.encoding.crf"]
+            size = FAKE.video_big if crf < 28 else FAKE.video_small
+            return self._send_bytes(200, b"\x00\x00\x00\x18ftypmp42" + b"soun" + b"\x00" * size, "video/mp4")
+        if path == "/interrupt":
+            return self._send(200, {})
+        return self._send(404, {"error": "no route"})
 
     # ---- Runpod v2 + Hugging Face + proxy health
     def do_GET(self):
         p = self.path
+        if p.startswith("/tg/"):
+            self.raw = b""
+            return self._tg({})
+        m = re.match(r"^/proxy/(pod\d+)-8188(/[^?]*)(?:\?(.*))?$", p)
+        if m:
+            return self._comfy(m.group(1), m.group(2), m.group(3) or "", None)
         with FAKE.lock:
             if p.startswith("/v2/catalog/gpus"):
                 return self._send(200, {"gpus": FAKE.gpus})
@@ -190,6 +326,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self._body()
         p = self.path
+        if p.startswith("/tg/"):
+            return self._tg(body)
+        m = re.match(r"^/proxy/(pod\d+)-8188(/[^?]*)(?:\?(.*))?$", p)
+        if m:
+            return self._comfy(m.group(1), m.group(2), m.group(3) or "", body)
         if p == "/v2/pods":
             with FAKE.lock:
                 if FAKE.fail_creates > 0:
@@ -303,12 +444,17 @@ ENV.update({
     "CLAUDE_ALT_HF_API": f"http://127.0.0.1:{PORT_}/hf",
     "CLAUDE_ALT_PROXY_URL": f"http://127.0.0.1:{PORT_}/proxy/{{pod}}-{{port}}",
     "CLAUDE_ALT_RENEW_SEC": "1", "CLAUDE_ALT_POLL_SEC": "0.2", "CLAUDE_ALT_READY_TIMEOUT": "30",
+    "CLAUDE_ALT_TELEGRAM_API": f"http://127.0.0.1:{PORT_}/tg",
+    "CLAUDE_ALT_STUDIO_POLL_SEC": "0.05", "CLAUDE_ALT_STUDIO_LONG_POLL": "1",
     "PYTHONIOENCODING": "utf-8",
 })
 os.environ.update({k: v for k, v in ENV.items() if k.startswith("CLAUDE_ALT_")})
 spec = importlib.util.spec_from_file_location("claude_alt", SCRIPT)
 CA = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(CA)
+spec = importlib.util.spec_from_file_location("claude_alt_studio", HERE / "claude-alt-studio.py")
+ST = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ST)
 
 
 def run_alt(*args, cwd=None, timeout=180, extra_env=None):
@@ -355,7 +501,7 @@ def test_bare_command_and_shortcuts_open_a_session():
     check(n(["qwen4"]) == ["server", "qwen4"] and n(["hf:a/b:Q4_K_M"]) == ["server", "hf:a/b:Q4_K_M"], "model shortcut")
     check(n(["--no-phone"]) == ["server", "--no-phone"], "options alone mean a session too")
     for keep in (["models"], ["server-status"], ["server-stop"], ["ask", "server", "x"], ["delegate", "server", "x"],
-                 ["server", "qwen38"], ["-h"], ["--help"]):
+                 ["server", "qwen38"], ["-h"], ["--help"], ["studio"]):
         check(n(keep) == keep, f"commands pass through unchanged: {keep}")
 
 
@@ -738,6 +884,334 @@ def test_delegate_end_to_end_commits_on_a_worktree_branch():
           "after ToolSearch the tool is sent, and its result reads as the tool's definition")
 
 
+# --------------------------------------------------------------------------- the studio
+
+def the owner's(text, uid=STUDIO_USER, chat_type="private", n=[0]):  # noqa: B006  (a running update id)
+    n[0] += 1
+    return {"update_id": n[0], "message": {"message_id": n[0], "from": {"id": uid}, "chat": {"id": uid, "type": chat_type},
+                                           "date": int(time.time()), "text": text}}
+
+
+def new_studio(idle_min=10):
+    return ST.Studio(CA, CA.Runpod("k"), ST.Telegram(STUDIO_TOKEN), STUDIO_USER, idle_min=idle_min)
+
+
+def sent(method=None):
+    return [c for c in FAKE.tg_calls if method is None or c["method"] == method]
+
+
+def texts():
+    return " | ".join(str(c.get("text") or c.get("caption") or "") for c in FAKE.tg_calls)
+
+
+def refs_ok(graph):
+    return all(v[0] in graph for n in graph.values() for v in n["inputs"].values() if isinstance(v, list))
+
+
+def test_studio_graphs_follow_the_makers_workflows():
+    check([ST.frames_for(s) for s in (5, 10, 15)] == [124, 243, 362], "H3's 17k+5 grid at 24 fps: 5 s is 124 frames")
+    full = ST.image_graph("a red fox", 768, 1152, 7)
+    k = full["8"]["inputs"]
+    check((k["steps"], k["cfg"], k["sampler_name"], k["scheduler"]) == (35, 5.0, "euler", "simple"),
+          f"chatrlabs' 35-step workflow: {k}")
+    check(full["4"]["inputs"]["prompt"] == "a red fox" and full["4"]["inputs"]["negative_prompt"] == "", "prompt in, empty negative")
+    check(full["5"]["inputs"]["width"] == 768 and full["7"]["inputs"]["height"] == 1152, "the size reaches the latent and the shift")
+    check(full["1"]["inputs"]["unet_name"] == ST.IMG_UNET and "11" not in full and refs_ok(full), "no LoRA, links all resolve")
+    fast = ST.image_graph("a red fox", 1024, 1024, 7, fast=True)
+    check(fast["8"]["inputs"]["steps"] == 8 and fast["8"]["inputs"]["cfg"] == 1.0
+          and fast["11"]["class_type"] == "LoraLoaderBypassModelOnly" and fast["6"]["inputs"]["model"] == ["11", 0]
+          and refs_ok(fast), "fast: the maker's 8-step Turbo LoRA at CFG 1")
+    v = ST.video_graph("a boat at sunset", 1344, 768, 124, 9)
+    check(v["5"]["inputs"]["length"] == 124 and v["8"]["inputs"]["steps"] == 20 and v["7"]["inputs"]["sampler_name"] == "res_multistep"
+          and v["1"]["inputs"]["unet_name"] == "s3.safetensors" and v["2"]["inputs"]["type"] == "minimax", "the H3 template with Sulphur 3")
+    check(v["14"]["inputs"]["audio"] == ["13", 0] and v["14"]["inputs"]["fps"] == 24.0, "the clip carries the decoded audio at 24 fps")
+    check(v["15"]["inputs"]["format.codec.encoding.crf"] == 18.0 and refs_ok(v), "H.264 at CRF 18; links resolve")
+    vf = ST.video_graph("x", 768, 1344, 243, 9, fast=True, crf=28)
+    check(vf["8"]["inputs"]["model"] == ["11", 0] and vf["9"]["inputs"]["model"] == ["11", 0] and vf["8"]["inputs"]["steps"] == 6
+          and vf["11"]["inputs"]["lora_name"] == ST.VID_TURBO and vf["15"]["inputs"]["format.codec.encoding.crf"] == 28.0
+          and refs_ok(vf), "fast: the template's Turbo LoRA at 6 steps feeds both scheduler and guider")
+    for kind, spec_ in ST.KINDS.items():
+        for dest, size, url in spec_["files"]:
+            check(re.search(r"/resolve/[0-9a-f]{40}/", url) and size > 100_000_000, f"{kind}: {dest} pinned to a revision and a size")
+    names = {d.split("/", 1)[1] for d, _, _ in ST.KINDS["image"]["files"]} | {d.split("/", 1)[1] for d, _, _ in ST.KINDS["video"]["files"]}
+    used = {v_ for g in (full, fast, v, vf) for n in g.values() for v_ in n["inputs"].values() if str(v_).endswith(".safetensors")}
+    check(used <= names, f"every file a graph loads is downloaded: {used - names}")
+
+
+def test_studio_machine_is_locked_pinned_and_placed():
+    a100 = {"id": "NVIDIA A100 80GB PCIe", "name": "A100", "cloud": "SECURE", "price": 2.09, "dcs": ["CA-MTL-3"]}
+    vb = ST.pod_body(CA, "studio-video", ST.KINDS["video"], a100, "key-1")
+    check(vb["image"].startswith("python:3.12-slim@sha256:") and vb["ports"] == ["8188/http"], "pinned image, the lock's port only")
+    check(vb["dataCenterIds"] == ["CA-MTL-3"] and vb["env"]["STUDIO_PLACES"] == " ".join(ST.PLACES), "video: allowed places, twice")
+    check(vb["env"]["STUDIO_KEY"] == "key-1" and vb["restarts"] == {"policy": "NEVER"} and vb["startSsh"] is False
+          and vb["startJupyter"] is False and vb["stopAt"].endswith("Z") and vb["name"].startswith("claude-alt-studio-video-"),
+          "locked, never restarted, no SSH or Jupyter, leased, named for server-status")
+    ib = ST.pod_body(CA, "studio-image", ST.KINDS["image"], {"id": "NVIDIA A40", "cloud": "SECURE", "price": 0.59}, "k")
+    check("dataCenterIds" not in ib and ib["env"]["STUDIO_PLACES"] == "", "images may run anywhere")
+    try:
+        ST.pod_body(CA, "studio-video", ST.KINDS["video"], {"id": "x", "name": "x", "cloud": "SECURE", "price": 1}, "k")
+        raise AssertionError("a video card with no allowed data centre must not deploy (an empty list means anywhere)")
+    except RuntimeError:
+        pass
+    script = vb["entrypoint"][2]
+    check(vb["entrypoint"][:2] == ["/bin/bash", "-c"] and script.index("RUNPOD_DC_ID") < script.index("studio-gate.py")
+          < script.index("curl"), "the place check comes before the lock and before any download")
+    check("python3 main.py --listen 127.0.0.1 --port 8189" in script and "--disable-metadata" in script
+          and script.rstrip().endswith("exit 6"), "ComfyUI only behind the lock, no prompt in saved files; when it ends the container ends")
+    check(f"refs/tags/{ST.COMFYUI_VERSION}" in script and "-c /tmp/studio-constraints.txt" in script, "pinned ComfyUI, torch kept")
+    bash = shutil.which("bash")
+    if bash:
+        check(subprocess.run([bash, "-n", "-c", script], capture_output=True).returncode == 0, "the start script parses")
+        env = dict(os.environ, STUDIO_PLACES=" ".join(ST.PLACES), STUDIO_KEY="k")
+        us = subprocess.run([bash, "-c", script], env=dict(env, RUNPOD_DC_ID="US-TX-3"), capture_output=True, text=True, timeout=30)
+        check(us.returncode == 3 and "not allowed" in us.stderr, f"a US machine stops before anything: {us.returncode} {us.stderr}")
+        head = script.split("# 2. The lock")[0]
+        for dc in ("AP-IN-1", "CA-MTL-3", "EUR-IS-2"):
+            ok = subprocess.run([bash, "-c", head], env=dict(env, RUNPOD_DC_ID=dc), capture_output=True, text=True, timeout=30)
+            check(ok.returncode == 0, f"{dc} is allowed: {ok.stderr}")
+        for dc in ("EU-RO-1", "US-MO-1", ""):
+            bad = subprocess.run([bash, "-c", head], env=dict(env, RUNPOD_DC_ID=dc), capture_output=True, text=True, timeout=30)
+            check(bad.returncode == 3, f"{dc or 'no data centre'} is refused")
+
+
+def test_studio_lock_needs_the_key_and_forwards():
+    def free_port():
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        return port
+    gate_port, comfy_port = free_port(), free_port()
+    phase = TMP / "phase.txt"
+    phase.write_text("downloading", encoding="utf-8")
+    gate = subprocess.Popen([sys.executable, "-c", ST.GATE_PY], env=dict(os.environ, STUDIO_KEY="sekret", STUDIO_GATE_PORT=str(gate_port),
+                            STUDIO_COMFY_PORT=str(comfy_port), STUDIO_PHASE_FILE=str(phase), RUNPOD_DC_ID="AP-IN-1"))
+    big = os.urandom(2_000_000)
+
+    class Comfy(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            data = big if self.path.startswith("/view") else b'{"system": {}}'
+            self.send_response(200)
+            self.send_header("content-type", "application/octet-stream")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            n = int(self.headers.get("content-length") or 0)
+            data = self.rfile.read(n)
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    comfy = None
+    try:
+        def get(path, key="sekret", data=None):
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"http://127.0.0.1:{gate_port}{path}", data=data, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+        for _ in range(50):
+            try:
+                socket.create_connection(("127.0.0.1", gate_port), timeout=0.2).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        check(get("/health", key=None)[0] == 401 and get("/health", key="wrong")[0] == 401, "no key or a wrong key: locked")
+        status, body = get("/health")
+        check(status == 503 and json.loads(body)["state"] == "downloading" and json.loads(body)["place"] == "AP-IN-1", f"start progress: {status} {body}")
+        comfy = ThreadingHTTPServer(("127.0.0.1", comfy_port), Comfy)
+        threading.Thread(target=comfy.serve_forever, daemon=True).start()
+        status, body = get("/health")
+        check(status == 200 and json.loads(body)["state"] == "ready", f"ready once ComfyUI answers: {status} {body}")
+        status, body = get("/prompt", data=b'{"prompt": {"1": {}}}')
+        check(status == 200 and body == b'{"prompt": {"1": {}}}', "a job goes through unchanged")
+        status, body = get("/view?filename=x.mp4&type=output")
+        check(status == 200 and body == big, "a 2 MB file comes back whole")
+        check(get("/view?filename=x.mp4", key=None)[0] == 401, "and never without the key")
+    finally:
+        gate.kill()
+        gate.wait()
+        if comfy:
+            comfy.shutdown()
+
+
+def test_studio_image_job_end_to_end_then_idle_off():
+    FAKE.gpus = [GPU_A40, GPU_A6000, GPU_A100_DC]
+    st = new_studio()
+    st.handle(The owner's("tall a red fox in fresh snow"))
+    check(st.work_once(0.5), "the job was queued and run")
+    body = FAKE.created[0]
+    check(len(FAKE.created) == 1 and body["gpu"]["id"] == "NVIDIA RTX A6000" and "dataCenterIds" not in body,
+          f"one machine, the cheapest 48 GB card, any place: {body['gpu']}")
+    g = FAKE.comfy_prompts[0]
+    check(g["4"]["inputs"]["prompt"] == "a red fox in fresh snow" and g["5"]["inputs"]["width"] == 768
+          and g["5"]["inputs"]["height"] == 1152 and g["8"]["inputs"]["steps"] == 35, "tall, full quality, the words after the options")
+    photo, doc = sent("sendPhoto"), sent("sendDocument")
+    check(photo and doc and photo[0]["photo"] == 908 and doc[0]["document"] == 908, f"a photo and the full file: {photo} {doc}")
+    check("768×1152" in photo[0]["caption"] and "today $" in photo[0]["caption"], f"caption: {photo[0]['caption']}")
+    check("Starting the image GPU" in texts() and "ready in" in texts() and "Canada" in texts(), f"progress told: {texts()}")
+    check(FAKE.pods and st.servers.get("image"), "the GPU stays on for the next one")
+    st.handle(The owner's("a second idea"))
+    check(st.work_once(0.5) and len(FAKE.created) == 1 and len(FAKE.comfy_prompts) == 2, "the next image reuses the GPU")
+    st.janitor_once(now=time.time() + 9 * 60)
+    check(st.servers.get("image") and FAKE.pods, "9 idle minutes: still on")
+    st.servers["image"].started -= 600   # as if it had run 10 minutes ($0.33/hour: about $0.06)
+    st.janitor_once(now=time.time() + 11 * 60)
+    check(FAKE.pods == {} and not st.servers and "off after 10 idle minutes" in texts(), f"off after 10 idle minutes: {texts()[-300:]}")
+    spent, limit = st.spend.get()
+    check(spent > 0 and limit == 5.0, f"the cost is booked against $5 a day: {spent} {limit}")
+    on_disk = " ".join(p.read_text(encoding="utf-8", errors="replace") for p in (TMP / ".claude" / "state").rglob("*") if p.is_file())
+    check("red fox" not in on_disk and "second idea" not in on_disk, "no prompt is written to the laptop")
+
+
+def test_studio_strangers_and_groups_are_ignored():
+    st = new_studio()
+    st.handle(The owner's("make me something", uid=999))
+    st.handle(The owner's("in a group", chat_type="group"))
+    check(st.jobs.qsize() == 0 and not st.work_once(0.05), "nothing queued")
+    check(FAKE.tg_calls == [] and FAKE.created == [], "no answer to them, no machine")
+    st.handle(The owner's("/video"))
+    check(st.jobs.qsize() == 0 and "Add your idea" in texts(), "options without an idea: told how")
+
+
+def test_studio_video_runs_only_in_allowed_places_and_asks_before_a_dearer_card():
+    FAKE.gpus = [GPU_PRO6000_EU]
+    st = new_studio()
+    st.handle(The owner's("/video 10s a sailboat at sunset, gulls calling"))
+    st.work_once(0.5)
+    check(FAKE.created == [] and "No video GPU is free in the countries" in texts(), f"EU/US-only card: nothing started: {texts()}")
+    FAKE.tg_calls.clear()
+    FAKE.gpus = [GPU_PRO6000_EU, GPU_H100_IN]
+    st.handle(The owner's("/video fast a sailboat at sunset"))
+    st.work_once(0.5)
+    check(FAKE.created == [] and "Reply yes" in texts() and "4.39" in texts(), f"a $4.39 card waits for the owner's word: {texts()}")
+    st.handle(The owner's("yes"))
+    check(st.work_once(0.5), "after yes the job runs")
+    body = FAKE.created[0]
+    check(body["gpu"]["id"] == "NVIDIA H100 80GB HBM3" and body["dataCenterIds"] == ["AP-IN-1"],
+          f"the H100, only in India (not its EU-FR-1 stock): {body.get('dataCenterIds')}")
+    g = FAKE.comfy_prompts[0]
+    check(g["11"]["class_type"] == "LoraLoaderModelOnly" and g["5"]["inputs"]["length"] == 124, "fast, 5 seconds by default")
+    vid = sent("sendVideo")
+    check(vid and vid[0]["video"] == 3016 and vid[0]["duration"] == "5" and vid[0]["supports_streaming"] == "true",
+          f"the clip arrives as a streamable video: {vid}")
+    st.stop(final=False)
+    check(FAKE.pods == {} and "Stopped" in texts(), "/stop deletes it")
+    ok, _ = CA.pick_gpus(CA.Runpod("k"), 80, 3.0, ST.PLACES)
+    check(not ok, "no allowed card under $3 here")
+    FAKE.gpus = [GPU_A100_DC, GPU_PRO6000_EU]
+    ok, _ = CA.pick_gpus(CA.Runpod("k"), 80, 3.0, ST.PLACES)
+    check([g_["dcs"] for g_ in ok] == [["CA-MTL-3"]], f"only Canada of the A100's stock; out-of-stock Japan skipped: {ok}")
+    plain, _ = CA.pick_gpus(CA.Runpod("k"), 80, 3.0)
+    check(plain and all("dcs" not in g_ for g_ in plain), "without places, the choice is unchanged")
+
+
+def test_studio_big_clip_is_made_smaller_without_generating_again():
+    FAKE.gpus = [GPU_A100_DC]
+    old = ST.MAX_UPLOAD
+    ST.MAX_UPLOAD = 1000
+    try:
+        st = new_studio()
+        st.handle(The owner's("/video tall a dancer in the rain"))
+        st.work_once(0.5)
+        first, second = FAKE.comfy_prompts
+        check(first["15"]["inputs"]["format.codec.encoding.crf"] == 18.0 and second["15"]["inputs"]["format.codec.encoding.crf"] == 28.0,
+              "re-saved at CRF 28")
+        check({k: v for k, v in first.items() if k != "15"} == {k: v for k, v in second.items() if k != "15"},
+              "everything else identical (same seed), so ComfyUI reuses what it made")
+        check(sent("sendVideo") and sent("sendVideo")[0]["video"] == 316 and first["5"]["inputs"]["width"] == 768,
+              "the smaller clip is sent")
+        FAKE.video_small = 5000
+        st.handle(The owner's("/video another one"))
+        st.work_once(0.5)
+        check("over Telegram's 50 MB limit" in texts(), "still too big: told, nothing broken")
+        st.stop(final=True)
+        check(FAKE.pods == {} and "Studio is off" in texts(), "closing deletes the GPU")
+    finally:
+        ST.MAX_UPLOAD = old
+
+
+def test_studio_limit_status_and_errors():
+    FAKE.gpus = [GPU_A40]
+    st = new_studio()
+    st.spend.add(5.01)
+    st.handle(The owner's("a lighthouse"))
+    st.work_once(0.5)
+    check(FAKE.created == [] and "limit of $5.00 is reached" in texts(), "over the daily limit: nothing starts")
+    st.handle(The owner's("/limit 10"))
+    check(st.spend.get()[1] == 10.0 and "limit is now $10.00" in texts(), "/limit raises today's limit")
+    FAKE.comfy_error = True
+    st.handle(The owner's("a lighthouse"))
+    st.work_once(0.5)
+    check("didn't work: ComfyUI stopped with CUDA out of memory." in texts() and st.servers.get("image"),
+          f"a failed job is explained, the GPU stays: {texts()[-300:]}")
+    FAKE.comfy_error = False
+    FAKE.comfy_refuse = True
+    st.handle(The owner's("a lighthouse"))
+    st.work_once(0.5)
+    check("ComfyUI refused it (15: Value not in list)" in texts(), "a refused graph names the node and reason")
+    FAKE.comfy_refuse = False
+    st.handle(The owner's("/status"))
+    check("Image GPU: on, A40 in Canada" in texts() and "Today: $" in texts(), f"/status: {texts()[-400:]}")
+    FAKE.comfy_die = True
+    st.handle(The owner's("a lighthouse"))
+    st.work_once(0.5)
+    check("stopped working, so I deleted it" in texts() and not st.servers and FAKE.pods == {}, "a dead machine is reported and deleted")
+    FAKE.comfy_die = False
+    st.handle(The owner's("/nonsense"))
+    check("I don't know /nonsense" in texts(), "unknown commands are named")
+    st.stop(final=True)
+
+
+def test_studio_a_machine_that_cannot_start_is_not_retried():
+    FAKE.gpus = [GPU_A40, GPU_A6000]
+    FAKE.comfy_fail_state = "failed: ComfyUI did not install: ERROR: No matching distribution found for av>=17.1.0"
+    st = new_studio()
+    st.handle(The owner's("a lighthouse"))
+    st.work_once(0.5)
+    check(len(FAKE.created) == 1 and FAKE.pods == {} and not st.servers,
+          f"one machine, deleted, no second card rented for the same failure: {len(FAKE.created)}")
+    check("could not start, so I deleted it: ComfyUI did not install: ERROR: No matching distribution" in texts(),
+          f"the reason reaches the owner: {texts()[-300:]}")
+    FAKE.comfy_fail_state = "failed: a model file did not download"
+    FAKE.tg_calls.clear()
+    st.handle(The owner's("a lighthouse"))
+    st.work_once(0.5)
+    check(len(FAKE.created) == 1 + CA.MAX_MACHINES and FAKE.pods == {},
+          f"a download failure may be the network: the next cards are tried, then it stops: {len(FAKE.created)}")
+    check("could be made ready" in texts(), f"and says so: {texts()[-300:]}")
+
+
+def test_studio_command_runs_from_any_folder_and_cleans_up():
+    FAKE.gpus = [GPU_A40]
+    FAKE.tg_updates = [the owner's("fast a quick test image")]
+    FAKE.tg_reject_after = "sendDocument"    # once the image is delivered, Telegram "revokes" the token
+    folder = TMP / "anywhere"
+    folder.mkdir(exist_ok=True)
+    r = run_alt("studio", cwd=folder, timeout=60, extra_env={"STUDIO_TELEGRAM_BOT_TOKEN": STUDIO_TOKEN,
+                                                             "STUDIO_TELEGRAM_USER_ID": str(STUDIO_USER)})
+    out = r.stdout + r.stderr
+    check(r.returncode == 0, f"exit {r.returncode}: {out[-1500:]}")
+    check("@TestStudioBot is waiting" in out and "rejected the studio bot's token" in out and "stopped" in out, f"told: {out[-900:]}")
+    check(sent("setMyCommands") and "Studio is on" in texts() and sent("sendPhoto") and "Studio is off" in texts(),
+          f"menu, hello, the image, goodbye: {texts()[-500:]}")
+    check(FAKE.pods == {} and len(FAKE.created) == 1, "the GPU is gone after")
+    check(FAKE.comfy_prompts[0]["8"]["inputs"]["steps"] == 8, "fast reached the graph")
+    no_key = run_alt("studio", cwd=folder, timeout=30, extra_env={"STUDIO_TELEGRAM_BOT_TOKEN": "", "STUDIO_TELEGRAM_USER_ID": ""})
+    check(no_key.returncode != 0 and "STUDIO_TELEGRAM_BOT_TOKEN" in (no_key.stdout + no_key.stderr), "a missing token is named")
+
+
 if __name__ == "__main__":
     only = sys.argv[1:]
     for fn in (test_bare_command_and_shortcuts_open_a_session, test_bot_token_file_gets_plain_line_endings,
@@ -751,7 +1225,14 @@ if __name__ == "__main__":
                test_ask_end_to_end_starts_leases_answers_and_deletes, test_full_market_falls_back_to_the_next_card,
                test_a_machine_that_dies_while_starting_is_replaced, test_price_limit_starts_nothing, test_server_that_never_loads_is_deleted,
                test_leftover_from_a_dead_launcher_is_deleted_and_status_and_stop_work,
-               test_delegate_end_to_end_commits_on_a_worktree_branch):
+               test_delegate_end_to_end_commits_on_a_worktree_branch,
+               test_studio_graphs_follow_the_makers_workflows, test_studio_machine_is_locked_pinned_and_placed,
+               test_studio_lock_needs_the_key_and_forwards, test_studio_image_job_end_to_end_then_idle_off,
+               test_studio_strangers_and_groups_are_ignored,
+               test_studio_video_runs_only_in_allowed_places_and_asks_before_a_dearer_card,
+               test_studio_big_clip_is_made_smaller_without_generating_again, test_studio_limit_status_and_errors,
+               test_studio_a_machine_that_cannot_start_is_not_retried,
+               test_studio_command_runs_from_any_folder_and_cleans_up):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)
     SERVER.shutdown()

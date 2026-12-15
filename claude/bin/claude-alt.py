@@ -17,6 +17,8 @@ USES
   claude-alt models                            the server models you can name
   claude-alt server-status                     any running server, its price, its stop time
   claude-alt server-stop                       delete every claude-alt server now
+  claude-alt studio                            your Telegram studio bot: uncensored images and
+                                               videos on your own GPU (claude-alt-studio.py)
 
 MODEL is a name from `claude-alt models`, or any Hugging Face GGUF as hf:<user>/<repo>:<quant>.
 
@@ -28,6 +30,7 @@ Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, n
 import argparse
 import datetime as dt
 import http.client
+import importlib.util
 import json
 import os
 import re
@@ -293,9 +296,11 @@ def record_failed_gpu(gpu):
     FAILED_GPUS.write_text(json.dumps(d), encoding="utf-8")
 
 
-def pick_gpus(rp, min_vram, max_price):
+def pick_gpus(rp, min_vram, max_price, places=None):
     """Cheapest first: community cards, then secure ones, all at or under max_price. A card type
-    that failed in the last few hours goes last."""
+    that failed in the last few hours goes last. With places (data-centre name prefixes; the
+    studio's video model may only run in some countries), only cards the catalog shows in stock
+    in one of them, each carrying those data centres as "dcs"."""
     out = []
     for cloud in ("COMMUNITY", "SECURE"):
         try:
@@ -310,8 +315,15 @@ def pick_gpus(rp, min_vram, max_price):
                     or (g.get("memory") or 0) < min_vram or avail in ("NONE", "UNAVAILABLE", "OUT_OF_STOCK")
                     or not g.get(cloud.lower(), True)):
                 continue
-            out.append({"id": g["id"], "name": g.get("name") or g["id"], "memory": g.get("memory"),
-                        "price": float(price), "cloud": cloud})
+            card = {"id": g["id"], "name": g.get("name") or g["id"], "memory": g.get("memory"),
+                    "price": float(price), "cloud": cloud}
+            if places:
+                card["dcs"] = [str(d.get("id")) for d in g.get("dataCenters") or []
+                               if str(d.get("id") or "").startswith(tuple(places))
+                               and str(d.get("availability") or "").upper() not in ("NONE", "UNAVAILABLE", "OUT_OF_STOCK")]
+                if not card["dcs"]:
+                    continue
+            out.append(card)
     failed = _failed_gpus()
     out.sort(key=lambda x: (f"{x['id']}|{x['cloud']}" in failed, x["price"], x["cloud"] != "COMMUNITY"))
     affordable = [g for g in out if g["price"] <= max_price]
@@ -408,6 +420,7 @@ class Server:
         self.pod_id = None
         self.url = None
         self.key = secrets.token_urlsafe(32)
+        self.gpu = None           # the card the current machine runs on
         self.price = 0.0
         self.started = None
         self.first_started = None
@@ -425,7 +438,7 @@ class Server:
             self.reused = True
             say(f"using the {self.alias} server another claude-alt session already has running.")
             return
-        affordable, everything = pick_gpus(self.rp, self.spec["min_vram"], self.max_price)
+        affordable, everything = pick_gpus(self.rp, self.spec["min_vram"], self.max_price, self.spec.get("places"))
         if not affordable:
             if everything:
                 cheapest = everything[0]
@@ -439,15 +452,16 @@ class Server:
             if machines >= MAX_MACHINES or time.time() >= deadline:
                 break
             try:
-                pod = self.rp.create(pod_body(self.alias, self.spec, gpu, self.key))
+                pod = self.rp.create(self.make_pod_body(gpu))
             except RuntimeError as e:
                 last_error = str(e)
                 log("create_failed", gpu=gpu["id"], cloud=gpu["cloud"], error=last_error[:200])
                 continue
             machines += 1
+            self.gpu = gpu
             self.pod_id = pod.get("id")
             self.price = float(pod.get("cost") or gpu["price"])
-            self.url = PROXY_URL.format(pod=self.pod_id, port=PORT)
+            self.url = PROXY_URL.format(pod=self.pod_id, port=self.spec.get("port", PORT))
             self.started = time.time()
             self.first_started = self.first_started or self.started
             self._write_state()
@@ -469,6 +483,10 @@ class Server:
         self.stop()
         sys.exit("claude-alt: no server could be made ready this time. Everything started has been deleted; "
                  f"nothing is running.{' Last answer from Runpod: ' + last_error if last_error and not machines else ''}")
+
+    def make_pod_body(self, gpu):
+        """The machine's start settings for this card. The studio's servers bring their own."""
+        return pod_body(self.alias, self.spec, gpu, self.key)
 
     def _wait_ready(self, deadline):
         say(f"loading {self.spec['about']}. A new machine downloads the model first; this takes a few minutes.")
@@ -1179,7 +1197,15 @@ def cmd_stop(_ns):
     return 0
 
 
-COMMANDS = ("server", "ask", "delegate", "models", "server-status", "server-stop")
+def cmd_studio(_ns):
+    """The Telegram studio lives in its own file and reuses this one (Server, Runpod, helpers)."""
+    spec_ = importlib.util.spec_from_file_location("claude_alt_studio", Path(__file__).with_name("claude-alt-studio.py"))
+    studio = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(studio)
+    return studio.run(sys.modules[__name__])
+
+
+COMMANDS = ("server", "ask", "delegate", "models", "server-status", "server-stop", "studio")
 
 
 def normalize_args(argv):
@@ -1214,11 +1240,12 @@ def main(argv=None):
     sub.add_parser("models")
     sub.add_parser("server-status")
     sub.add_parser("server-stop")
+    sub.add_parser("studio")
     ns = ap.parse_args(argv)
     if ns.cmd == "server":
         return cmd_drive(ns, passthrough)
     return {"ask": cmd_ask, "delegate": cmd_delegate, "models": cmd_models,
-            "server-status": cmd_status, "server-stop": cmd_stop}[ns.cmd](ns)
+            "server-status": cmd_status, "server-stop": cmd_stop, "studio": cmd_studio}[ns.cmd](ns)
 
 
 if __name__ == "__main__":
