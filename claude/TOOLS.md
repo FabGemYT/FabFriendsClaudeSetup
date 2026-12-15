@@ -912,7 +912,7 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   | --- | --- | --- | --- |
   | `claude` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | everything, 99% of the time |
   | `claude-chrome` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | same, with the browser bridge on |
-  | `claude-alt [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default Atomic Chat's Qwen 4 35B-A3B uncensored (Q4_K_M, 48 GB card); also `qwen38` (the video's), `qwen38-small`, `qwen38-huihui` | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
+  | `claude-alt [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default Atomic Chat's Qwen 4 35B-A3B uncensored (Q4_K_M, 1M memory, repair add-on, 48 GB card); also `qwen38` (the video's), `qwen38-small`, `qwen38-huihui` | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
 
   **`claude-alt` (2026-12-12, the owner's decision; plan, sources and status in `hq/CLAUDE_ALT_PLAN.md`).**
   Other models inside this same harness, not through OpenRouter (The owner's call). Routes: `server` now;
@@ -937,9 +937,10 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     (`items: false` beside `prefixItems` dropped, alone it becomes `maxItems: 0`, a `false`
     property or `anyOf`/`oneOf` member removed). Anything else it refuses ("JSON schema error at
     #/..."): the relay leaves out the tool with that path, logs `tool_dropped`, and sends again.
-  - `--fallback-model` is the route's own model. `--permission-mode manual`: auto mode stays ON
-    with a non-Claude model and sends its classifier calls to that model (10 calls, then "could not
-    evaluate this action", a block). Headless uses add `--permission-prompts none`, so only what the
+  - `--fallback-model` is the route's own model. Never auto mode: it stays ON with a non-Claude
+    model and sends its classifier calls to that model (10 calls, then "could not evaluate this
+    action", a block). Driven sessions use `acceptEdits` and headless ones `manual`, and since 15 Dec
+    every session sets `disableAutoMode`. Headless uses add `--permission-prompts none`, so only what the
     allow list permits runs; `ask` also gets `--tools Read,Grep,Glob,WebFetch --strict-mcp-config`
     because Edit and Write are on the allow list.
   - A 127.0.0.1 relay folds Claude Code's mid-conversation `role:"system"` messages into the
@@ -1009,6 +1010,30 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     holds several Q4_K_M builds; llama.cpp fetched shard 2 (the n-gram table) by itself. Live: ready
     in 1.1 minutes on an A40, answered correctly ($0.01), and as a delegate fixed a bug and
     committed it in 5 turns ($0.02). The video's Qwen 3.8 stays available as `qwen38`.
+  - Like the owner's Opus sessions (15 Dec, the owner's choices; plan 3g). **Memory:** Qwen 4 is trained for
+    1,048,576 tokens and now gets all of it: `-c 1048576` with q8_0 keys and q4_0 values. Only 10 of
+    its 40 layers keep a cache, so that is 8.7 GB beside the 38.58 GB weights and fits a 48 GB card
+    (q8_0 values, 11.4 GB, would not). Measured on an A40: loads, `n_ctx` 1048576. **Sampling:**
+    Qwen's thinking-mode settings (`--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0`), the ones Atomic
+    Chat's own guide for this model uses; Claude Code sends no sampling fields, so the server's
+    defaults are what the model runs with (llama.cpp's generic ones until 15 Dec). **Repair
+    add-on:** Atomic Chat's 4 MB rank-8 LoRA for the v6 GGUFs (on AD-Q4_K_M: 11.3% fewer output
+    tokens, 9.3% faster, same 260/300 correct). llama.cpp's `--lora` takes only a local file, so the
+    pod starts through a Runpod v2 `entrypoint` of `/bin/sh -c` that curls it (the image's HEALTHCHECK
+    uses curl) and then execs the same `llama-server` with `--lora`; a failed download starts it
+    without, and the launcher prints "repair add-on: on/off" from `/lora-adapters`. **Thinking:**
+    `--effort xhigh` on every launch; the template turns it into "Reasoning effort is set to xhigh"
+    (checked with `/apply-template`; it accepts low, high, xhigh and refuses max). **Prompts:**
+    driven sessions open in `acceptEdits`, and `disableAutoMode` takes auto mode out of the session
+    (measured: Shift+Tab cycles accept edits, plan, manual). **Writing:** the notice asks for answers
+    laid out to be easy to read and navigate, never shorter; phone sessions also get the layout of
+    the 12 Dec reply the owner liked best (emoji and UPPERCASE title, 1️⃣-style section numbers, ═ lines
+    between parts, • bullets, ✅/⚠️/📌 markers, the owner's questions last as a numbered list), in plain
+    text, since the bot shows Markdown raw and its MarkdownV2 mode has no fallback. Plain "titles
+    and bullets" guidance (first 15 Dec try) came out readable but bare; this one reproduced the owner's
+    favourite.
+    claude.ai connectors never load in these sessions (`ANTHROPIC_AUTH_TOKEN` is set; docs): the
+    Supabase, Vercel and GitHub CLIs do the same jobs.
 
   **The OpenRouter lane (`claude-or`) was DROPPED on 2026-08-05, deliberately. Do not rebuild it
   without re-reading this paragraph and hq log Session 21.** It worked for plain completions but

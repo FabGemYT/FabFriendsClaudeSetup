@@ -81,15 +81,22 @@ SERVER_MODELS = {
         "extra": ["--spec-type", "draft-mtp", "--spec-draft-n-max", "2"],
     },
     # Picked from Hugging Face on 12 Dec 2026 (most downloaded and liked recent uncensored GGUFs,
-    # official base model, GGUF files only). Qwen 4 keeps a cache on 10 of 40 layers: ~1.4 GB at 128k.
-    # The repo holds several Q4_K_M builds (the split v6 build at the root and a single-file build
-    # in recompute-20261205/), so the file is pinned: shard 1 of the split build, whose shard 2 is
-    # only the n-gram lookup table and is fetched beside it.
+    # official base model, GGUF files only). The repo holds several Q4_K_M builds (the split v6
+    # build at the root and a single-file build in recompute-20261205/), so the file is pinned:
+    # shard 1 of the split build, whose shard 2 is only the n-gram lookup table, fetched beside it.
+    # Memory (15 Dec): trained for 1,048,576 tokens. Only 10 of its 40 layers keep a cache (2 KV
+    # heads of 256): 10,880 bytes a token at q8_0, 8,320 with q4_0 values, so 1M is 8.7 GB beside
+    # the 38.58 GB weights and fits a 48 GB card, where q8_0 values (11.4 GB) would not.
+    # Sampling: Qwen's thinking-mode settings, which Atomic Chat's own guide for this model uses;
+    # Claude Code sends none, so these are what the model runs with.
     "qwen4": {
         "hf": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
         "hf_file": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
-        "about": "Qwen 4 35B-A3B uncensored by Atomic Chat, the newest Qwen and the most downloaded uncensored model (Q4_K_M, 38.6 GB)",
-        "min_vram": 48, "ctx": 131072, "extra": [],
+        "lora_url": "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/"
+                    "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
+        "about": "Qwen 4 35B-A3B uncensored by Atomic Chat, the newest Qwen and the most downloaded uncensored model (Q4_K_M, 38.6 GB, 1M memory)",
+        "min_vram": 48, "ctx": 1048576, "cache_v": "q4_0",
+        "extra": ["--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0"],
     },
     "qwen38-huihui": {
         "hf": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF:Q6_K",
@@ -352,11 +359,12 @@ def pod_body(alias, spec, gpu, api_key):
     # --no-mmproj: -hf would also fetch and load the vision add-on, which a coding session never
     # uses (the first real crash happened inside it).
     args = ["-hf", spec["hf"], "--no-mmproj", "--alias", alias, "-c", str(spec["ctx"]), "-ngl", "99", "-fa", "on",
-            "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "-np", "2", "--kv-unified", "--jinja",
+            "--cache-type-k", spec.get("cache_k", "q8_0"), "--cache-type-v", spec.get("cache_v", "q8_0"),
+            "-np", "2", "--kv-unified", "--jinja",
             "--port", str(PORT), "--host", "0.0.0.0"] + list(spec.get("extra", []))
     if spec.get("hf_file"):
         args[2:2] = ["-hff", spec["hf_file"]]   # an exact file beats a quant tag that matches several
-    return {
+    body = {
         "name": f"{POD_PREFIX}{alias}-{dt.datetime.now().strftime('%m%d-%H%M%S')}"[:60],
         "image": IMAGE,
         "cmd": args,
@@ -371,6 +379,20 @@ def pod_body(alias, spec, gpu, api_key):
         # llama.cpp every few seconds for minutes). Stopped, it reads EXITED and we move on.
         "restarts": {"policy": "NEVER"},
     }
+    if spec.get("lora_url"):
+        # llama.cpp's --lora reads only a local file, so the container starts through a shell that
+        # fetches the add-on first (curl is in the image: its HEALTHCHECK uses it), then runs the
+        # same llama-server with the same arguments ("$@" is cmd). No add-on, no failure: it starts
+        # without it, and the launcher says which (lora_status).
+        body["entrypoint"] = ["/bin/sh", "-c", LORA_START, "sh"]
+        body["env"]["LORA_URL"] = spec["lora_url"]
+    return body
+
+
+LORA_FILE = "/tmp/repair-lora.gguf"
+LORA_START = (f'L=; if curl -fsSL --retry 3 --max-time 120 -o {LORA_FILE} "$LORA_URL"; then L="--lora {LORA_FILE}"; '
+              'else echo "claude-alt: the repair add-on did not download; starting without it" >&2; fi; '
+              'exec /app/llama-server $L "$@"')
 
 
 MAX_MACHINES = 3   # machines tried per launch before giving up
@@ -457,6 +479,12 @@ class Server:
                 mins = (time.time() - self.started) / 60
                 say(f"server ready after {mins:.1f} min.")
                 log("pod_ready", pod=self.pod_id, minutes=round(mins, 1))
+                if self.spec.get("lora_url"):
+                    on = self.lora_status()
+                    if on is not None:
+                        say("  repair add-on: on." if on else
+                            "  repair add-on: off (it did not download; the model works without it).")
+                        log("lora_status", pod=self.pod_id, on=on)
                 return "ready"
             if up is not None and uptime is not None and up < uptime:
                 resets += 1   # the container started over: a crash the restart policy did not stop
@@ -475,6 +503,16 @@ class Server:
             time.sleep(POLL_SEC)
         say("  the server did not become ready in time.")
         return "timeout"
+
+    def lora_status(self):
+        """True when llama.cpp loaded an adapter, False when none, None when it could not be asked."""
+        req = urllib.request.Request(self.url + "/lora-adapters", headers={"Authorization": f"Bearer {self.key}",
+                                                                           "User-Agent": "claude-alt"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return bool(json.load(r))
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+            return None
 
     def _health(self):
         """(state, container uptime in seconds or None)."""
@@ -878,7 +916,7 @@ def lane_env(base_url, token, model, ctx, route):
     # CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS stays unset: it forces tool search off, and a project
     # like an online store does not fit the window without it. What open servers cannot use (server-side
     # context edits, server tools such as the advisor) is left out by the relay (adapt_request);
-    # auto mode's server-side review never starts because these sessions run in Manual.
+    # auto mode's server-side review never starts because these sessions never run in auto mode.
     for k in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"):
         env.pop(k, None)
     env.update({
@@ -889,6 +927,11 @@ def lane_env(base_url, token, model, ctx, route):
         "ANTHROPIC_DEFAULT_SONNET_MODEL": model, "ANTHROPIC_DEFAULT_HAIKU_MODEL": model,
         "CLAUDE_CODE_SUBAGENT_MODEL": model,
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(ctx), "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx),
+        # A full re-read of a long conversation sends no events, only keep-alive bytes: 6.4 minutes
+        # at 710k tokens on an A40 (measured 15 Dec), so about 9 near 1M. The event watchdog would
+        # end a pings-only stream after about 10 minutes (docs, "Streaming idle watchdogs"); give
+        # it 15. A dead connection still ends after 5 minutes without any bytes.
+        "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "900000", "CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS": "300000",
         "CLAUDE_ALT_ROUTE": route,
     })
     return env
@@ -903,6 +946,9 @@ def lane_args(model, about, provider, mode, phone=False):
         # was measured to defer nothing here, so "true" (2026-12-12, 2.1.346).
         "env": {"ENABLE_TOOL_SEARCH": "true"},
         "permissions": {"deny": SECRET_READ_DENY},
+        # auto mode sends its safety checks to this model (measured: 10 classifier calls, then a
+        # block), so it is taken out of these sessions: not in Shift+Tab, not offered in a prompt.
+        "disableAutoMode": "disable",
     }
     if phone and mode == "drive":
         overlay["enabledPlugins"] = {PHONE_PLUGIN: True}
@@ -915,6 +961,10 @@ def lane_args(model, about, provider, mode, phone=False):
               "that provider, so do not open .env files or other secret files, and never print a secret value: "
               "refer to variables by name. Remote Control and auto mode are not available in this session; "
               "permission prompts go to the terminal.")
+    # The owner's ask (15 Dec): replies laid out like Opus's, never cut shorter.
+    notice += (" Lay out every answer so it is easy to read and navigate: a short title for each part, short "
+               "paragraphs, bulleted or numbered lists, and tables where they help. That is about layout, not "
+               "length: write as fully as the task or the user's request needs.")
     if mode == "delegate":
         notice += (" You are working alone in a separate git worktree on its own branch. Commit your work there "
                    "with clear messages. Never push, never open a pull request, never touch the main checkout. "
@@ -924,11 +974,19 @@ def lane_args(model, about, provider, mode, phone=False):
     if phone and mode == "drive":
         # Measured 2026-12-12: with tool search on, the Telegram tools are deferred like any other.
         notice += (" Messages from the user's phone arrive here through Telegram. To answer one, first load the "
-                   "reply tool with ToolSearch (query \"select:mcp__plugin_telegram_telegram__reply\"), then call it.")
-    # auto mode would send its safety checks to this model (measured: 10 classifier calls,
-    # then a block), so these sessions use Manual.
+                   "reply tool with ToolSearch (query \"select:mcp__plugin_telegram_telegram__reply\"), then call it. "
+                   "Telegram shows plain text, so Markdown symbols (**, #, backticks, tables) appear raw: never use "
+                   "them there. Lay every reply out like this instead: an emoji and an UPPERCASE title on the first "
+                   "line; each part under a keycap number and an UPPERCASE heading (1️⃣ DONE, 2️⃣ LEFT TO DO), with a "
+                   "line of ═ between parts and blank lines around it; • for bullets and 1. 2. 3. for steps; one "
+                   "fitting emoji at the start of an item where it helps the eye (✅ done, ⚠️ risk, 📌 open, "
+                   "📝 decision); and the questions for the user last, as a numbered list. Give the same content "
+                   "and depth as in the terminal.")
+    # Driven sessions: edits without a prompt, commands still ask unless allow-listed (The owner's yes,
+    # 15 Dec). Headless uses stay in Manual with --permission-prompts none (only the allow list).
     args = ["--settings", json.dumps(overlay), "--fallback-model", model,
-            "--permission-mode", "manual", "--append-system-prompt", notice]
+            "--permission-mode", "acceptEdits" if mode == "drive" else "manual",
+            "--effort", "xhigh", "--append-system-prompt", notice]
     if phone and mode == "drive":
         args += ["--channels", f"plugin:{PHONE_PLUGIN}"]
     if mode in ("ask", "delegate"):

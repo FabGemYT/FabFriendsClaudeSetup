@@ -162,6 +162,10 @@ class Handler(BaseHTTPRequestHandler):
                 if FAKE.health_calls > FAKE.health_ok_after:
                     return self._send(200, {"status": "ok"})
                 return self._send(503, {"error": {"message": "Loading model"}})
+            m = re.match(r"^/proxy/pod(\d+)-\d+/lora-adapters$", p)
+            if m:   # llama.cpp lists the adapters it loaded: here, one when the pod was given LORA_URL
+                env = FAKE.created[int(m.group(1)) - 1].get("env") or {}
+                return self._send(200, [{"id": 0, "path": "/tmp/repair-lora.gguf", "scale": 1.0}] if env.get("LORA_URL") else [])
         return self._send(404, {"error": "no route"})
 
     def do_PATCH(self):
@@ -241,6 +245,7 @@ class Handler(BaseHTTPRequestHandler):
                                   "deferred": [t.get("name") for t in body.get("tools") or [] if t.get("defer_loading")],
                                   "system": sys_text, "results": len(results),
                                   "result_text": " ".join(text_of(b.get("content")) for b in results),
+                                  "effort": (body.get("output_config") or {}).get("effort"),
                                   "last": text_of((msgs[-1] if msgs else {}).get("content"))[:160]})
             # Only the main conversation (it offers tools) follows the script; Claude Code's side
             # requests (titles, summaries) carry no tools and always get plain text.
@@ -406,6 +411,17 @@ def test_pod_body_is_locked_leased_and_correct():
     check("--no-mmproj" in body["cmd"], "the vision add-on is not loaded")
     check(body["restarts"] == {"policy": "NEVER"}, "a crash stops the container instead of looping it")
     check(body["name"].startswith("claude-alt-") and body["stopAt"].endswith("Z"), "name prefix and a stop time")
+    check("entrypoint" not in body and "--cache-type-v q8_0" in args, "other models keep the image's own start and q8 values")
+    q4 = CA.pod_body("qwen4", CA.SERVER_MODELS["qwen4"], {"id": "NVIDIA RTX A6000", "cloud": "COMMUNITY", "price": 0.33}, "k")
+    a4 = " ".join(q4["cmd"])
+    for needle in ("-c 1048576", "--cache-type-k q8_0", "--cache-type-v q4_0",
+                   "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0", "--jinja", "--no-mmproj"):
+        check(needle in a4, f"Qwen 4: 1M memory, q8 keys and q4 values, Qwen's thinking sampling: {needle!r} in {a4}")
+    check(q4["entrypoint"] == ["/bin/sh", "-c", CA.LORA_START, "sh"] and q4["env"]["LORA_URL"].endswith(
+          "/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf") and q4["env"]["LLAMA_API_KEY"] == "k",
+          "Qwen 4 starts through a shell that fetches the repair add-on, still locked with the key")
+    check('exec /app/llama-server $L "$@"' in CA.LORA_START and "curl -fsSL" in CA.LORA_START
+          and "starting without it" in CA.LORA_START, "the same server and arguments, with or without the add-on")
 
 
 def test_lane_args_carry_every_safeguard():
@@ -413,7 +429,7 @@ def test_lane_args_carry_every_safeguard():
     overlay = json.loads(drive[drive.index("--settings") + 1])
     check(overlay["env"]["ENABLE_TOOL_SEARCH"] == "true", "tool search on (the relay answers it; \"auto\" defers nothing)")
     check("Read(**/.env*)" in overlay["permissions"]["deny"], "secret files are unreadable")
-    check(drive[drive.index("--permission-mode") + 1] == "manual", "manual, not auto")
+    check(drive[drive.index("--permission-mode") + 1] == "acceptEdits", "driven: edits without a prompt, not auto")
     check(drive[drive.index("--fallback-model") + 1] == "qwen38", "fallback stays on the route")
     check("--permission-prompts" not in drive, "a driven session can still ask the person")
     check("--channels" not in drive and "enabledPlugins" not in overlay, "no phone unless asked")
@@ -436,6 +452,20 @@ def test_lane_args_carry_every_safeguard():
     check(ask[ask.index("--permission-prompts") + 1] == "none", "ask never waits for a person")
     dele = CA.lane_args("qwen38", "x", "y", "delegate")
     check(json.loads(dele[dele.index("--settings") + 1])["worktree"]["baseRef"] == "head", "delegate branches from HEAD")
+    for name, a in (("drive", drive), ("phone", phone), ("ask", ask), ("delegate", dele)):
+        ov_ = json.loads(a[a.index("--settings") + 1])
+        check(a[a.index("--effort") + 1] == "xhigh", f"{name}: xhigh thinking, the owner's choice")
+        check(ov_["disableAutoMode"] == "disable", f"{name}: auto mode cannot be picked")
+        note = a[a.index("--append-system-prompt") + 1]
+        check("easy to read and navigate" in note and "not length" in note, f"{name}: layout guidance")
+        check(not re.search(r"\b(brief|concise|shorter|short answer|keep it short)\b", note, re.I),
+              f"{name}: nothing asks for shorter answers: {note}")
+    check(ask[ask.index("--permission-mode") + 1] == "manual" and dele[dele.index("--permission-mode") + 1] == "manual",
+          "headless uses keep Manual (with prompts none, only the allow list runs)")
+    pn = phone[phone.index("--append-system-prompt") + 1]
+    check("Telegram shows plain text" in pn and "same content and depth" in pn, "Telegram replies: plain-text layout, same depth")
+    check(all(x in pn for x in ("1️⃣", "UPPERCASE", "═", "•", "✅", "⚠️", "numbered list")),
+          "Telegram layout like the owner's 12 Dec favourite: emoji title, keycap sections, ═ lines, bullets, markers, questions last")
     os.environ["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
     try:
         env = CA.lane_env("http://u", "tok", "qwen38", 131072, "server")
@@ -446,6 +476,10 @@ def test_lane_args_carry_every_safeguard():
               "ANTHROPIC_DEFAULT_HAIKU_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL")), "every model slot is the route's model")
     check("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS" not in env,
           "the switch that forces tool search off is never passed on, even when inherited")
+    check(env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"] == "900000" and env["CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS"] == "300000",
+          "a long re-read (pings only, about 9 minutes near 1M) is not cut off; a dead line still is after 5")
+    check(CA.lane_env("http://u", "t", "qwen4", CA.SERVER_MODELS["qwen4"]["ctx"], "server")["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
+          == "1048576", "Claude Code is told the window is 1M")
 
 
 def test_tool_search_is_answered_by_the_relay():
@@ -614,6 +648,9 @@ def test_ask_end_to_end_starts_leases_answers_and_deletes():
           "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"], "bare launch runs Qwen 4, its exact file")
     check(all(not m["deferred"] for m in FAKE.messages), "no deferred tools reach the server")
     check(FAKE.refused == [], f"the strict server refused nothing: {FAKE.refused}")
+    check("repair add-on: on." in out, f"the launcher reports the repair add-on: {out[-600:]}")
+    main_ = [m for m in FAKE.messages if m["tools"]]
+    check(main_ and all(m["effort"] == "xhigh" for m in main_), f"the model is asked for xhigh: {[m['effort'] for m in main_]}")
     check(not any(m.get("refused_system_role") for m in FAKE.messages),
           "no request reached the server with a mid-conversation system message (the relay folds them)")
     main = [m for m in FAKE.messages if m["tools"]]
