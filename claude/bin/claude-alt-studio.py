@@ -7,7 +7,7 @@ and photos are edited, combined, turned into a clip or put into a new scene. Not
 nothing is billed until a message arrives. The GPU is deleted after 10 idle minutes, on /stop,
 when this window closes, and by Runpod's stop timer within 20 minutes if the laptop dies.
 
-Models, licences and the reasons for every choice: hq/CLAUDE_ALT_PLAN.md, steps 6 and 6b.
+Models, licences and the reasons for every choice: hq/CLAUDE_ALT_PLAN.md, steps 6 to 6d.
 claude-alt.py loads this file and passes itself in; its Server, Runpod and helpers are reused
 unchanged. Standard library only. Tests: bin/test-claude-alt.py (fake Telegram, ComfyUI, Runpod).
 """
@@ -77,6 +77,8 @@ VID_UNET = "s3.safetensors"
 VID_CLIP = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 VID_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
 VID_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
+# The official H3 templates' Turbo LoRA: clips over 10 seconds (step 6d). It fits every layer of
+# Sulphur 3, a pruned build; lightx2v's newer v1.2 does not (51 of its 259 layers are skipped).
 VID_TURBO = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
 VID_REF_UNET = "s3_ref2va.safetensors"          # Sulphur 3's own reference-video model
 VID_REF_TURBO = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"   # the R2V template's speed LoRA (tests)
@@ -207,7 +209,8 @@ def video_graph(prompt, width, height, frames, seed, fast=False, crf=18, first=N
     by the template's own helper; with `refs`, reference video from up to nine uploaded photos,
     on Sulphur's reference model. The node numbers stay the same in every form. Plain attention:
     ComfyUI's INT8 "comfy kitchen attention" was 12-13% faster in step 6c but changed the picture
-    more than a different GPU does and measured about 10% less sharp, so it is not used."""
+    more than a different GPU does and measured about 10% less sharp, so it is not used. `fast`:
+    the templates' Turbo LoRA at their `turbo_steps` (8; the reference template's 4)."""
     model = ["11", 0] if fast else ["1", 0]
     g = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": VID_REF_UNET if refs else VID_UNET, "weight_dtype": "default"}},
@@ -219,7 +222,7 @@ def video_graph(prompt, width, height, frames, seed, fast=False, crf=18, first=N
         "6": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
         "7": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "res_multistep"}},
         "8": {"class_type": "BasicScheduler", "inputs": {"model": model, "scheduler": "simple",
-                                                          "steps": (4 if refs else 6) if fast else 20, "denoise": 1.0}},
+                                                          "steps": (4 if refs else 8) if fast else 20, "denoise": 1.0}},
         "9": {"class_type": "BasicGuider", "inputs": {"model": model, "conditioning": ["5", 0]}},
         "10": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["6", 0], "guider": ["9", 0], "sampler": ["7", 0],
                                                                   "sigmas": ["8", 0], "latent_image": ["5", 1]}},
@@ -820,15 +823,23 @@ MODES = ("image", "edit", "video", "from_photo", "between", "reference")
 # its first one loading its own model). An A100 took 2.1x as long. The first clip on a new GPU
 # also loads the model (2 minutes on the H100, 3.5 on the A100).
 MINUTES = {"video": 3.5, "from_photo": 3.5, "between": 3.5, "reference": 7}
+# The fast mode's share of a full clip's time, fitted (step 6d) so a 15-second clip on the H100
+# comes to about 8.6 minutes: 6c measured 46 s of a clip outside the sampling steps and 8.2 s a
+# step, and a step of 15 seconds is 5.7 times the work of one of 5.
+FAST_SHARE = 0.43
+# Clips longer than this go fast (The owner's choice, 16 Dec: "turbo is fine i guess, i need speed"),
+# except reference video: ComfyUI's H3 guide says turbo there loses faces ("pose/face drift").
+FAST_OVER = 10
 
 
-def clip_minutes(mode, seconds, gpu, first):
+def clip_minutes(mode, seconds, gpu, first, fast=False):
     """About how long a clip takes, for the owner's message. Longer clips grow faster than their length
     (half the work grows with its square): a 15-second clip on the H100 was still running at 14.6
-    minutes in step 6c, and this says 20."""
+    minutes in step 6c, and this says 20 at full quality, 9 in the fast mode."""
     r = frames_for(seconds) / frames_for(5)
     h100 = "H100" in (gpu or "")
-    m = MINUTES[mode] * (r * r + r) / 2 * (1 if h100 else 2.1) + ((2 if h100 else 3.5) if first else 0)
+    m = (MINUTES[mode] * (FAST_SHARE if fast else 1) * (r * r + r) / 2 * (1 if h100 else 2.1)
+         + ((2 if h100 else 3.5) if first else 0))
     return max(1, round(m))
 
 
@@ -836,7 +847,7 @@ class Job:
     def __init__(self, mode, prompt, photos=(), shape=None, seconds=5, gen=0, fast=False):
         self.mode, self.prompt, self.photos, self.seconds, self.gen = mode, prompt, list(photos), seconds, gen
         self.kind = "image" if mode in ("image", "edit") else "video"
-        self.fast = fast         # the makers' speed LoRAs: tests only; the owner always gets the full settings
+        self.fast = fast         # the makers' speed LoRAs: clips over FAST_OVER seconds; pictures never
         self.shape = shape       # None: the photo decides
         self.width, self.height = SIZES[self.kind][shape] if shape else (None, None)
         self.max_price = None    # set when the owner said yes to a dearer card
@@ -854,7 +865,8 @@ HELP = ("🎨 STUDIO\n\n"
         "Just say what you want.\n"
         "• \"a lighthouse in a storm\" makes a picture.\n"
         "• Say video, clip or animate for a video with sound: \"a 10 second vertical video of a sailboat at sunset\".\n"
-        "• Shape: vertical, horizontal or square. Length: 5 to 15 seconds.\n\n"
+        "• Shape: vertical, horizontal or square. Length: 5 to 15 seconds. Over 10 seconds uses the fast "
+        "mode (about twice as quick), except a new scene from your photos.\n\n"
         "With photos:\n"
         "• One photo and a change: \"make it night, add rain\".\n"
         "• Up to 4 photos for one picture: \"put the man from photo 1 in the room from photo 2\".\n"
@@ -1058,11 +1070,14 @@ class Studio:
             "reference": f"🎬 Got it: a {s} {SHAPE_WORDS.get(shape)} video with sound, with the people and things in "
                          f"your {n} photos.",
         }[mode]
+        fast = kind == "video" and seconds > FAST_OVER and mode != "reference"
         if kind == "video" and capped:
             said += " 15 seconds is the longest it makes."
+        if fast:
+            said += f" Fast mode, since it's over {FAST_OVER} seconds."
         if ignored:
             said += " It keeps your photo's shape."
-        return Job(mode, prompt, photos, shape, seconds), said
+        return Job(mode, prompt, photos, shape, seconds, fast=fast), said
 
     def photos_in_reply(self, reply):
         """The picture(s) a reply points at: the whole album if it was one, else the one picture."""
@@ -1136,7 +1151,7 @@ class Studio:
             if job.mode == "reference" and not self.ensure_extra(srv, job):
                 return
             if job.kind == "video":
-                minutes = 2 if job.fast else clip_minutes(job.mode, job.seconds, (srv.gpu or {}).get("name"), not srv.warm)
+                minutes = clip_minutes(job.mode, job.seconds, (srv.gpu or {}).get("name"), not srv.warm, job.fast)
                 self.reply(f"🎬 Making it now, about {minutes} minute{'s' if minutes > 1 else ''}.")
                 t0 = time.time()
             data = self.render(srv, job, seed)
@@ -1148,12 +1163,13 @@ class Studio:
         except StudioError as e:
             self.reply(f"❌ That {noun} didn't work: {e}. Send it again to retry.")
             self.ca.log("studio_job", kind=job.kind, mode=job.mode, photos=len(job.photos), fast=job.fast, ok=False,
-                        error=str(e)[:200])
+                        clip=job.seconds if job.kind == "video" else None, error=str(e)[:200])
             return
         spent = time.time() - t0
         self.deliver(job, srv, data, spent)
+        # `clip`: the clip's length; `seconds`: how long it took (with `fast`, what the times are fitted to)
         self.ca.log("studio_job", kind=job.kind, mode=job.mode, photos=len(job.photos), fast=job.fast, ok=True,
-                    seconds=round(spent), mb=round(len(data) / 1e6, 1))
+                    clip=job.seconds if job.kind == "video" else None, seconds=round(spent), mb=round(len(data) / 1e6, 1))
         self.ca.say(f"studio: {noun} delivered ({job.mode}, {took(spent)}, {len(data) / 1e6:.1f} MB).")
 
     def ensure_server(self, job):

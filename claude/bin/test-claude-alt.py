@@ -1001,9 +1001,10 @@ def test_studio_graphs_follow_the_makers_workflows():
     check(v["14"]["inputs"]["audio"] == ["13", 0] and v["14"]["inputs"]["fps"] == 24.0, "the clip carries the decoded audio at 24 fps")
     check(v["15"]["inputs"]["format.codec.encoding.crf"] == 18.0 and refs_ok(v), "H.264 at CRF 18; links resolve")
     vf = ST.video_graph("x", 768, 1344, 243, 9, fast=True, crf=28)
-    check(vf["8"]["inputs"]["model"] == ["11", 0] and vf["9"]["inputs"]["model"] == ["11", 0] and vf["8"]["inputs"]["steps"] == 6
-          and vf["11"]["inputs"]["lora_name"] == ST.VID_TURBO and vf["15"]["inputs"]["format.codec.encoding.crf"] == 28.0
-          and refs_ok(vf), "fast: the template's Turbo LoRA at 6 steps feeds both scheduler and guider")
+    check(vf["8"]["inputs"]["model"] == ["11", 0] and vf["9"]["inputs"]["model"] == ["11", 0] and vf["8"]["inputs"]["steps"] == 8
+          and vf["11"]["inputs"]["lora_name"] == ST.VID_TURBO and vf["11"]["inputs"]["strength_model"] == 1.0
+          and vf["15"]["inputs"]["format.codec.encoding.crf"] == 28.0 and refs_ok(vf),
+          "fast: the template's Turbo LoRA at strength 1 and its turbo_steps 8 feeds both scheduler and guider")
     check(v["8"]["inputs"]["model"] == ["1", 0] and v["9"]["inputs"]["model"] == ["1", 0]
           and not any(n["class_type"] == "ModelAttentionBackend" for n in v.values()),
           "plain attention (the INT8 switch measured softer in step 6c)")
@@ -1570,6 +1571,50 @@ def test_studio_photo_videos_and_reference_video():
     check(FAKE.pods == {}, "every GPU deleted")
 
 
+def test_studio_long_clips_go_fast():
+    plan = new_studio().plan
+    for text, photos, fast in (("a 15 second video of waves", [], True), ("an 11 second clip of rain", [], True),
+                               ("a 1 minute video of waves", [], True), ("a 10 second video of waves", [], False),
+                               ("a video of waves", [], False), ("a 15 second picture of waves", [], False),
+                               ("make it a 12 second video, she waves", ["p1"], True),
+                               ("a 15 second video that goes from the first photo to the second", ["a", "b"], True),
+                               ("a 15 second video of us dancing on a beach", ["a", "b", "c"], False)):
+        job, said = plan(text, photos)
+        check(job.fast == fast and ("Fast mode, since it's over 10 seconds." in said) == fast,
+              f"{text!r} with {len(photos)} photos: fast={job.fast} ({job.mode}), {said!r}")
+    cm = ST.clip_minutes
+    check([cm("video", s, "H100 SXM", False, True) for s in (11, 12, 13, 14, 15)] == [5, 6, 7, 8, 9]
+          and cm("between", 15, "H100 SXM", True, True) == 11 and cm("from_photo", 15, "A100 80GB PCIe", False, True) == 18
+          and cm("video", 15, "H100 SXM", False) == 20,
+          "fast: about 9 minutes for 15 seconds on the H100 (11 with the model's first load), the A100 2.1x; full stays 20")
+    FAKE.gpus = [GPU_H100_IN]
+    st = new_studio()
+    st.handle(The owner's("a 15 second video of a fisherman rowing out at sunrise, gulls calling"))
+    check(texts().endswith("a 15-second horizontal video with sound. Fast mode, since it's over 10 seconds."), f"said back: {texts()}")
+    st.work_once(0.5)
+    g = FAKE.comfy_prompts[-1]
+    check(g["5"]["inputs"]["length"] == 362 and g["1"]["inputs"]["unet_name"] == ST.VID_UNET
+          and g["11"]["inputs"]["lora_name"] == ST.VID_TURBO and g["8"]["inputs"]["steps"] == 8
+          and g["8"]["inputs"]["model"] == g["9"]["inputs"]["model"] == ["11", 0] and refs_ok(g),
+          "15 seconds, on Sulphur 3 with the template's Turbo LoRA at 8 steps")
+    check("Making it now, about 11 minutes" in texts(), f"the time the owner is told, the model's first load included: {texts()}")
+    vid = sent("sendVideo")[-1]
+    check("· fast ·" in vid["caption"] and vid["duration"] == "15", f"the caption says fast: {vid}")
+    logged = (TMP / ".claude" / "state" / "claude-alt" / "log.jsonl").read_text(encoding="utf-8").splitlines()
+    job_log = [json.loads(x) for x in logged if '"studio_job"' in x][-1]
+    check(job_log["fast"] is True and job_log["ok"] is True and job_log["clip"] == 15 and "seconds" in job_log,
+          f"the log keeps fast, the clip's length and the time it took: {job_log}")
+    FAKE.tg_calls.clear()
+    st.handle(The owner's("a 10 second video of the same harbour at noon"))
+    st.work_once(0.5)
+    g = FAKE.comfy_prompts[-1]
+    check("11" not in g and g["8"]["inputs"]["steps"] == 20 and g["5"]["inputs"]["length"] == 243
+          and "Fast mode" not in texts() and "about 10 minutes" in texts() and "· fast" not in sent("sendVideo")[-1]["caption"],
+          f"10 seconds stays at full quality; the model is loaded by now: {texts()}")
+    st.stop(final=True)
+    check(FAKE.pods == {}, "every GPU deleted")
+
+
 def test_studio_album_arrives_through_the_poller():
     FAKE.gpus = [GPU_A40]
     st = new_studio()
@@ -1605,7 +1650,8 @@ if __name__ == "__main__":
                test_studio_command_runs_from_any_folder_and_cleans_up,
                test_studio_plain_english_is_understood_without_accidents, test_studio_photo_graphs_follow_the_makers_workflows,
                test_studio_photo_edit_end_to_end, test_studio_albums_replies_and_waiting_photos,
-               test_studio_photo_videos_and_reference_video, test_studio_album_arrives_through_the_poller):
+               test_studio_photo_videos_and_reference_video, test_studio_long_clips_go_fast,
+               test_studio_album_arrives_through_the_poller):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)
     SERVER.shutdown()
