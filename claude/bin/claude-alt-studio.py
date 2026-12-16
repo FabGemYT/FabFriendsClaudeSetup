@@ -41,8 +41,8 @@ PORT = 8188               # the lock listens here; ComfyUI itself only on the po
 
 # The official Python image, pinned (3.12-slim, 28 Nov, 43 MB). Measured 16 Dec on two A40s at
 # once: Runpod took 0.1 min to fetch it and 3.8 min to fetch its own ComfyUI image (5.6 GB, whose
-# ComfyUI 0.30 is too old here anyway). The start script adds PyTorch 2.10 for CUDA 12.8 and
-# COMFYUI_VERSION; both run, to the same result, on either image.
+# ComfyUI 0.30 is too old here anyway). The start script adds PyTorch 2.10 for the spec's CUDA
+# ("torch_cuda") and COMFYUI_VERSION; both run, to the same result, on either image.
 IMAGE = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
 COMFYUI_VERSION = "v0.48.0"
 
@@ -71,8 +71,11 @@ IMG_CLIP = "qwen3vl_8b_bf16.safetensors"
 IMG_VAE = "qwen_image_2.1_vae_bf16.safetensors"
 IMG_TURBO = "chatrlabs-omni-turbo-8step-fp32.safetensors"
 VID_UNET = "s3.safetensors"
-VID_CLIP = "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"
-VID_VAE = "minimax_h3_video_vae_fp16.safetensors"
+# The text encoder and video decoder of ComfyUI's current official H3 template (11.5 GB and 2.4 GB
+# smaller than the INT8 encoder and fp16 decoder step 6 used; Comfy-Org measured that decoder at
+# 67.7 dB PSNR against the fp16 one, and 1.4-2.7x faster).
+VID_CLIP = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+VID_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
 VID_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
 VID_TURBO = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
 VID_REF_UNET = "s3_ref2va.safetensors"          # Sulphur 3's own reference-video model
@@ -93,12 +96,17 @@ KINDS = {
     },
     "video": {
         "alias": "studio-video", "hf": SULPHUR[0], "noun": "clip", "port": PORT,
-        "about": "Sulphur 3, uncensored MiniMax H3 (75 GB of model files)",
-        "min_vram": 80, "max_price": 2.50, "disk": 150, "places": PLACES, "first_wait": "about 8 minutes",
+        "about": "Sulphur 3, uncensored MiniMax H3 (61 GB of model files)",
+        "min_vram": 80, "max_price": 4.50, "disk": 150, "places": PLACES, "first_wait": "about 6 to 8 minutes",
+        # ComfyUI 0.48 runs its fast kernels only on PyTorch for CUDA 13 ("Performance will be terrible
+        # with PyTorch CUDA versions below 13.0"), so only hosts whose driver runs CUDA 13. The H100
+        # first: 2.1x the A100's speed for the same cost per clip (step 6c, 16 Dec); the A100 when no
+        # H100 is free.
+        "torch_cuda": "cu130", "min_cuda": "13.0", "prefer": ("H100",),
         "files": [
             (f"diffusion_models/{VID_UNET}", 40225724328, hf(*SULPHUR, VID_UNET)),
-            (f"text_encoders/{VID_CLIP}", 27141342152, hf(*H3, f"text_encoders/{VID_CLIP}")),
-            (f"vae/{VID_VAE}", 5207808496, hf(*H3, f"vae/{VID_VAE}")),
+            (f"text_encoders/{VID_CLIP}", 15687142551, hf(*H3, f"text_encoders/{VID_CLIP}")),
+            (f"vae/{VID_VAE}", 2811065184, hf(*H3, f"vae/{VID_VAE}")),
             (f"vae/{VID_AUDIO_VAE}", 605254808, hf(*H3, f"vae/{VID_AUDIO_VAE}")),
             (f"loras/{VID_TURBO}", 1956193000, hf(*H3, f"loras/{VID_TURBO}")),
         ],
@@ -197,7 +205,9 @@ def video_graph(prompt, width, height, frames, seed, fast=False, crf=18, first=N
     form, with Sulphur 3 as the model and H.264 at the given quality. Text to video; with `first`
     (and `last`) an uploaded photo the clip starts (and ends) on, the canvas taken from that photo
     by the template's own helper; with `refs`, reference video from up to nine uploaded photos,
-    on Sulphur's reference model. The node numbers stay the same in every form."""
+    on Sulphur's reference model. The node numbers stay the same in every form. Plain attention:
+    ComfyUI's INT8 "comfy kitchen attention" was 12-13% faster in step 6c but changed the picture
+    more than a different GPU does and measured about 10% less sharp, so it is not used."""
     model = ["11", 0] if fast else ["1", 0]
     g = {
         "1": {"class_type": "UNETLoader", "inputs": {"unet_name": VID_REF_UNET if refs else VID_UNET, "weight_dtype": "default"}},
@@ -497,8 +507,8 @@ GATE
 python3 /tmp/studio-gate.py &
 # 3. ComfyUI and the model files, side by side; every file is checked against its size. Tools
 #    first: aria2c fetches each file over 16 connections (one connection ran as slow as 41 MB/s on
-#    16 Dec), uv installs PyTorch 2.10 for CUDA 12.8 and ComfyUI's packages several times faster
-#    than pip. If either cannot be installed, curl and pip do the same job, slower.
+#    16 Dec), uv installs PyTorch 2.10 for the machine's CUDA and ComfyUI's packages several times
+#    faster than pip. If either cannot be installed, curl and pip do the same job, slower.
 mkdir -p /comfy && cd /comfy || exit 5
 phase downloading
 need=""
@@ -530,7 +540,7 @@ __EXTRA_SCRIPT__
 install() {
   INSTALL="python3 -m pip install --no-cache-dir -q"
   python3 -m pip install --no-cache-dir -q uv && INSTALL="python3 -m uv pip install --system --quiet"
-  { python3 -c "import torch" 2> /dev/null || { $INSTALL torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cu128 && mark "PyTorch installed"; }; } \
+  { python3 -c "import torch" 2> /dev/null || { $INSTALL torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/__TORCH_CUDA__ && mark "PyTorch installed"; }; } \
   && python3 -c 'import importlib.metadata as m
 for p in ("torch", "torchvision", "torchaudio"):
     try: print(p + "==" + m.version(p))
@@ -585,7 +595,8 @@ def start_script(spec):
     lines = lambda files: "\n".join(f"{dest}|{size}|{url}" for dest, size, url in files)  # noqa: E731
     extra = EXTRA_SH.replace("__EXTRA_FILES__", lines(spec["extra"])) if spec.get("extra") else ""
     return (START_SH.replace("__GATE__", GATE_PY.strip("\n")).replace("__EXTRA_SCRIPT__", extra)
-            .replace("__FILES__", lines(spec["files"])).replace("__COMFYUI__", COMFYUI_VERSION))
+            .replace("__FILES__", lines(spec["files"])).replace("__COMFYUI__", COMFYUI_VERSION)
+            .replace("__TORCH_CUDA__", spec.get("torch_cuda", "cu128")))
 
 
 def pod_body(ca, alias, spec, gpu, key):
@@ -597,7 +608,7 @@ def pod_body(ca, alias, spec, gpu, key):
         "ports": [f"{PORT}/http"],
         "disk": spec["disk"],
         "cloud": gpu["cloud"],
-        "gpu": {"id": gpu["id"], "count": 1, "minCudaVersion": ca.MIN_CUDA},
+        "gpu": {"id": gpu["id"], "count": 1, "minCudaVersion": spec.get("min_cuda") or ca.MIN_CUDA},
         "stopAt": ca.iso_in(ca.LEASE_MIN),
         "restarts": {"policy": "NEVER"},
         "startSsh": False,
@@ -645,6 +656,7 @@ def server_class(ca):
             self.timeline = []      # the machine's own start steps, seconds after its container began
             self.pull_sec = None    # rented to container start: Runpod fetching the image
             self.extra_ready = False   # reference video's model is on this machine
+            self.warm = False       # a job has run here, so the model is loaded
 
         def make_pod_body(self, gpu):
             if self._stop.is_set():
@@ -803,7 +815,21 @@ class Spend:
 # What a job makes: a picture from words, a picture from the owner's photos, a clip from words, a clip
 # that starts from a photo, a clip from one photo to another, a new scene with the owner's photos' people.
 MODES = ("image", "edit", "video", "from_photo", "between", "reference")
-MINUTES = {"video": 8, "from_photo": 8, "between": 8, "reference": 9}   # a 5-second clip, full quality
+# Minutes for a 5-second clip at full quality on an H100 with the model loaded (measured 16 Dec,
+# step 6c: 3.5 from words, the same graph from a photo; 6.7 for a reference video from 9 photos,
+# its first one loading its own model). An A100 took 2.1x as long. The first clip on a new GPU
+# also loads the model (2 minutes on the H100, 3.5 on the A100).
+MINUTES = {"video": 3.5, "from_photo": 3.5, "between": 3.5, "reference": 7}
+
+
+def clip_minutes(mode, seconds, gpu, first):
+    """About how long a clip takes, for the owner's message. Longer clips grow faster than their length
+    (half the work grows with its square): a 15-second clip on the H100 was still running at 14.6
+    minutes in step 6c, and this says 20."""
+    r = frames_for(seconds) / frames_for(5)
+    h100 = "H100" in (gpu or "")
+    m = MINUTES[mode] * (r * r + r) / 2 * (1 if h100 else 2.1) + ((2 if h100 else 3.5) if first else 0)
+    return max(1, round(m))
 
 
 class Job:
@@ -1110,14 +1136,11 @@ class Studio:
             if job.mode == "reference" and not self.ensure_extra(srv, job):
                 return
             if job.kind == "video":
-                # Measured 16 Dec on an A100 80 GB: a 5-second clip in 8.1 min at full quality (the
-                # first one also loads the model), 3.1 min fast. Longer clips take longer than that.
-                minutes = 3 if job.fast else MINUTES[job.mode]
-                self.reply(f"🎬 Making it now, about {minutes} minutes." if job.seconds <= 5 else
-                           f"🎬 Making it now. A 5-second clip takes about {minutes} minutes, so {job.seconds} seconds "
-                           "takes longer.")
+                minutes = 2 if job.fast else clip_minutes(job.mode, job.seconds, (srv.gpu or {}).get("name"), not srv.warm)
+                self.reply(f"🎬 Making it now, about {minutes} minute{'s' if minutes > 1 else ''}.")
                 t0 = time.time()
             data = self.render(srv, job, seed)
+            srv.warm = True
         except GpuGone:
             self.retire(job.kind)
             self.reply("❌ The GPU stopped working, so I deleted it. Send your idea again to start a fresh one.")
@@ -1144,7 +1167,8 @@ class Studio:
             self.reply(f"The {kind} GPU had stopped (the laptop may have slept), so I'm starting a fresh one.")
         spec = KINDS[kind]
         cap = max(spec["max_price"], job.max_price or 0)
-        affordable, everything = self.ca.pick_gpus(self.rp, spec["min_vram"], cap, spec["places"])
+        affordable, everything = self.ca.pick_gpus(self.rp, spec["min_vram"], cap, spec["places"],
+                                                   spec.get("min_cuda"), spec.get("prefer", ()))
         if not affordable:
             if everything:
                 card = everything[0]

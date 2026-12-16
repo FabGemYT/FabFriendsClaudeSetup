@@ -50,6 +50,9 @@ GPU_H100_IN = {"id": "NVIDIA H100 80GB HBM3", "name": "H100 SXM", "manufacturer"
 GPU_PRO6000_EU = {"id": "NVIDIA RTX PRO 6000 Blackwell Server Edition", "name": "RTX PRO 6000", "manufacturer": "NVIDIA",
                   "memory": 96, "secure": True, "community": False, "price": {"secure": 2.19}, "availability": "LOW",
                   "dataCenters": [{"id": "EU-CZ-1", "availability": "LOW"}, {"id": "US-NE-1", "availability": "LOW"}]}
+GPU_H200_JP = {"id": "NVIDIA H200", "name": "H200 SXM", "manufacturer": "NVIDIA", "memory": 141,
+               "secure": True, "community": False, "price": {"secure": 5.29}, "availability": "LOW",
+               "dataCenters": [{"id": "AP-JP-1", "availability": "LOW"}, {"id": "EU-RO-1", "availability": "LOW"}]}
 STUDIO_TOKEN = "123456:TEST-studio-token"
 STUDIO_USER = 424242
 
@@ -63,6 +66,7 @@ class Fake:
 
     def reset(self):
         self.gpus = [GPU_A6000, GPU_A40, GPU_4090]
+        self.catalog_queries = []   # every catalog request, with its CUDA floor
         self.pods = {}
         self.created = []
         self.renewals = 0
@@ -313,6 +317,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._comfy(m.group(1), m.group(2), m.group(3) or "", None)
         with FAKE.lock:
             if p.startswith("/v2/catalog/gpus"):
+                FAKE.catalog_queries.append(p)
                 return self._send(200, {"gpus": FAKE.gpus})
             if p == "/v2/pods":
                 return self._send(200, {"pods": list(FAKE.pods.values())})
@@ -576,6 +581,24 @@ def test_a_card_that_just_failed_goes_last():
     check(ok[0]["name"] == "A40" and ok[1]["name"] == "RTX A6000" and ok[1]["cloud"] == "COMMUNITY"
           or ok[0]["name"] == "A40", f"the failed card type is tried after the others: {[(g['name'], g['cloud']) for g in ok]}")
     check([g for g in ok if g["name"] == "RTX A6000" and g["cloud"] == "COMMUNITY"], "but it is still available")
+
+
+def test_ipv4_is_tried_first():
+    import socket
+    v6a = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1", 443, 0, 0))
+    v6b = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::2", 443, 0, 0))
+    v4a = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("104.20.37.192", 443))
+    v4b = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.66.158.78", 443))
+    real = CA._system_getaddrinfo
+    try:
+        CA._system_getaddrinfo = lambda *a, **k: [v6a, v6b, v4a, v4b]
+        check(socket.getaddrinfo is CA._ipv4_first and socket.getaddrinfo("api.runpod.io", 443) == [v4a, v4b, v6a, v6b],
+              "IPv4 first, in the system's order, then IPv6 (The owner's network's IPv6 cost 21 s an address on 16 Dec)")
+        CA._system_getaddrinfo = lambda *a, **k: [v6a, v6b]
+        check(socket.getaddrinfo("ipv6-only.example", 443) == [v6a, v6b], "an IPv6-only host still works")
+    finally:
+        CA._system_getaddrinfo = real
+    check(socket.getaddrinfo("127.0.0.1", 80)[0][4][0] == "127.0.0.1", "the real lookup is back")
 
 
 def test_pod_body_is_locked_leased_and_correct():
@@ -981,6 +1004,17 @@ def test_studio_graphs_follow_the_makers_workflows():
     check(vf["8"]["inputs"]["model"] == ["11", 0] and vf["9"]["inputs"]["model"] == ["11", 0] and vf["8"]["inputs"]["steps"] == 6
           and vf["11"]["inputs"]["lora_name"] == ST.VID_TURBO and vf["15"]["inputs"]["format.codec.encoding.crf"] == 28.0
           and refs_ok(vf), "fast: the template's Turbo LoRA at 6 steps feeds both scheduler and guider")
+    check(v["8"]["inputs"]["model"] == ["1", 0] and v["9"]["inputs"]["model"] == ["1", 0]
+          and not any(n["class_type"] == "ModelAttentionBackend" for n in v.values()),
+          "plain attention (the INT8 switch measured softer in step 6c)")
+    check(v["2"]["inputs"]["clip_name"] == "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
+          and v["3"]["inputs"]["vae_name"] == "minimax_h3_video_vae_int8_convrot.safetensors",
+          "the official template's text encoder and video decoder")
+    check([ST.clip_minutes("video", s, "H100 SXM", False) for s in (5, 10, 15)] == [4, 10, 20]
+          and ST.clip_minutes("video", 5, "H100 SXM", True) == 6 and ST.clip_minutes("video", 5, "A100 PCIe", False) == 7
+          and ST.clip_minutes("video", 5, "A100 PCIe", True) == 11 and ST.clip_minutes("reference", 5, "H100 SXM", False) == 7,
+          "the times the owner is told: measured for 5 seconds, longer clips grow faster than their length, the A100 2.1x, "
+          "a new GPU's first clip loads the model")
     for kind, spec_ in ST.KINDS.items():
         for dest, size, url in spec_["files"] + spec_.get("extra", []):
             check(re.search(r"/resolve/[0-9a-f]{40}/", url) and size > 100_000_000, f"{kind}: {dest} pinned to a revision and a size")
@@ -1017,6 +1051,10 @@ def test_studio_machine_is_locked_pinned_and_placed():
           "video: the reference model waits in a script the lock runs when asked; the disk has room for it")
     ibs = ib["entrypoint"][2]
     check("cat > /tmp/studio-extra.sh" not in ibs and ST.VID_REF_UNET not in ibs and ib["disk"] == 60, "images: no reference model")
+    check("download.pytorch.org/whl/cu130 " in script and vb["gpu"]["minCudaVersion"] == "13.0" and "cu128" not in script,
+          "video: PyTorch for CUDA 13 (ComfyUI's fast kernels), only on hosts that run CUDA 13")
+    check("download.pytorch.org/whl/cu128 " in ibs and ib["gpu"]["minCudaVersion"] == "12.8" and "__TORCH_CUDA__" not in ibs,
+          "pictures: unchanged, PyTorch for CUDA 12.8 on CUDA 12.8 hosts")
     bash = shutil.which("bash")
     if bash:
         def run_bash(text, *args, env=None):   # from a file: Windows hands bash only ~8,190 characters of a -c argument
@@ -1178,15 +1216,18 @@ def test_studio_video_runs_only_in_allowed_places_and_asks_before_a_dearer_card(
     st.work_once(0.5)
     check(FAKE.created == [] and "No video GPU is free in the countries" in texts(), f"EU/US-only card: nothing started: {texts()}")
     FAKE.tg_calls.clear()
-    FAKE.gpus = [GPU_PRO6000_EU, GPU_H100_IN]
+    FAKE.gpus = [GPU_PRO6000_EU, GPU_H200_JP]
     st.handle(The owner's("/video a sailboat at sunset"))
     st.work_once(0.5)
-    check(FAKE.created == [] and "Reply yes" in texts() and "4.39" in texts(), f"a $4.39 card waits for the owner's word: {texts()}")
+    check(FAKE.created == [] and "Reply yes" in texts() and "5.29" in texts() and "4.50" in texts(),
+          f"a card over the $4.50 video limit waits for the owner's word: {texts()}")
     st.handle(The owner's("yes"))
     check(st.work_once(0.5), "after yes the job runs")
     body = FAKE.created[0]
-    check(body["gpu"]["id"] == "NVIDIA H100 80GB HBM3" and body["dataCenterIds"] == ["AP-IN-1"],
-          f"the H100, only in India (not its EU-FR-1 stock): {body.get('dataCenterIds')}")
+    check(body["gpu"]["id"] == "NVIDIA H200" and body["dataCenterIds"] == ["AP-JP-1"] and body["gpu"]["minCudaVersion"] == "13.0",
+          f"the H200, only in Japan (not its EU-RO-1 stock), on a CUDA 13 host: {body.get('dataCenterIds')}")
+    check(FAKE.catalog_queries and all("minCudaVersion=13.0" in q for q in FAKE.catalog_queries),
+          f"the video catalog asks for CUDA 13 hosts: {FAKE.catalog_queries[:2]}")
     g = FAKE.comfy_prompts[0]
     check("11" not in g and g["8"]["inputs"]["steps"] == 20 and g["5"]["inputs"]["length"] == 124,
           "always full quality, 5 seconds by default")
@@ -1202,6 +1243,19 @@ def test_studio_video_runs_only_in_allowed_places_and_asks_before_a_dearer_card(
     check([g_["dcs"] for g_ in ok] == [["CA-MTL-3"]], f"only Canada of the A100's stock; out-of-stock Japan skipped: {ok}")
     plain, _ = CA.pick_gpus(CA.Runpod("k"), 80, 3.0)
     check(plain and all("dcs" not in g_ for g_ in plain), "without places, the choice is unchanged")
+    spec = ST.KINDS["video"]
+    FAKE.gpus = [GPU_A100_DC, GPU_H100_IN, GPU_H200_JP]
+    FAKE.catalog_queries.clear()
+    ok, every = CA.pick_gpus(CA.Runpod("k"), 80, spec["max_price"], ST.PLACES, spec["min_cuda"], spec["prefer"])
+    check([g_["name"] for g_ in ok] == ["H100 SXM", "A100 80GB PCIe"] and every[0]["name"] == "A100 80GB PCIe",
+          f"the H100 first, the A100 next, the H200 over the limit left out; the full list stays cheapest first: {ok}")
+    check(all("minCudaVersion=13.0" in q for q in FAKE.catalog_queries), "the CUDA floor reaches the catalog")
+    CA.record_failed_gpu({"id": "NVIDIA H100 80GB HBM3", "cloud": "SECURE"})
+    ok, _ = CA.pick_gpus(CA.Runpod("k"), 80, spec["max_price"], ST.PLACES, spec["min_cuda"], spec["prefer"])
+    check([g_["name"] for g_ in ok] == ["A100 80GB PCIe", "H100 SXM"], f"an H100 that just failed goes behind the A100: {ok}")
+    FAKE.catalog_queries.clear()
+    CA.pick_gpus(CA.Runpod("k"), 48, 1.0)
+    check(all("minCudaVersion=12.8" in q for q in FAKE.catalog_queries), "pictures and claude-alt keep CUDA 12.8")
 
 
 def test_studio_big_clip_is_made_smaller_without_generating_again():
@@ -1533,7 +1587,7 @@ if __name__ == "__main__":
     for fn in (test_bare_command_and_shortcuts_open_a_session, test_bot_token_file_gets_plain_line_endings,
                test_pinned_file_beats_an_ambiguous_quant,
                test_gpu_choice_cheapest_fitting_nvidia_in_stock, test_a_card_that_just_failed_goes_last,
-               test_pod_body_is_locked_leased_and_correct,
+               test_ipv4_is_tried_first, test_pod_body_is_locked_leased_and_correct,
                test_lane_args_carry_every_safeguard, test_tool_search_is_answered_by_the_relay,
                test_schemas_llama_cpp_refuses_are_rewritten, test_a_tool_the_server_still_refuses_is_left_out,
                test_saved_model_is_put_back,

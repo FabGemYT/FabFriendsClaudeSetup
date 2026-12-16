@@ -37,6 +37,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -46,6 +47,20 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+# The owner's network (measured 16 Dec) hands out IPv6 addresses it cannot reach. Python tries a host's
+# addresses in the order the system lists them, IPv6 first, and Windows gives each up after 21 s,
+# so every call to Telegram waited 21 s and every call to Runpod's API or a pod 42 s before IPv4
+# answered in 0.1 s. IPv4 first, for this process (the relay, ask, delegate and the studio); IPv6
+# is still tried after it.
+_system_getaddrinfo = socket.getaddrinfo
+
+
+def _ipv4_first(*args, **kwargs):
+    return sorted(_system_getaddrinfo(*args, **kwargs), key=lambda info: info[0] != socket.AF_INET)
+
+
+socket.getaddrinfo = _ipv4_first
 
 HOME = Path(os.environ.get("CLAUDE_ALT_HOME") or Path.home())
 CLAUDE_DIR = HOME / ".claude"
@@ -252,8 +267,8 @@ class Runpod:
             detail = e.read().decode("utf-8", "replace")[:400]
             raise RuntimeError(f"Runpod {method} {path} -> {e.code}: {detail}") from None
 
-    def gpus(self, cloud):
-        q = f"/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}&minCudaVersion={MIN_CUDA}"
+    def gpus(self, cloud, min_cuda=None):
+        q = f"/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}&minCudaVersion={min_cuda or MIN_CUDA}"
         res = self.call("GET", q)
         return res.get("gpus", res if isinstance(res, list) else [])
 
@@ -296,15 +311,17 @@ def record_failed_gpu(gpu):
     FAILED_GPUS.write_text(json.dumps(d), encoding="utf-8")
 
 
-def pick_gpus(rp, min_vram, max_price, places=None):
+def pick_gpus(rp, min_vram, max_price, places=None, min_cuda=None, prefer=()):
     """Cheapest first: community cards, then secure ones, all at or under max_price. A card type
     that failed in the last few hours goes last. With places (data-centre name prefixes; the
     studio's video model may only run in some countries), only cards the catalog shows in stock
-    in one of them, each carrying those data centres as "dcs"."""
+    in one of them, each carrying those data centres as "dcs". With min_cuda, only hosts whose
+    driver runs that CUDA. With prefer (words in a card's id or name, e.g. "H100"), affordable
+    cards matching one come first; the full list stays cheapest first."""
     out = []
     for cloud in ("COMMUNITY", "SECURE"):
         try:
-            items = rp.gpus(cloud)
+            items = rp.gpus(cloud, min_cuda)
         except RuntimeError as e:
             log("catalog_error", cloud=cloud, error=str(e)[:200])
             continue
@@ -327,6 +344,9 @@ def pick_gpus(rp, min_vram, max_price, places=None):
     failed = _failed_gpus()
     out.sort(key=lambda x: (f"{x['id']}|{x['cloud']}" in failed, x["price"], x["cloud"] != "COMMUNITY"))
     affordable = [g for g in out if g["price"] <= max_price]
+    if prefer:
+        liked = lambda g: any(p.lower() in f"{g['id']} {g['name']}".lower() for p in prefer)  # noqa: E731
+        affordable.sort(key=lambda x: (f"{x['id']}|{x['cloud']}" in failed, not liked(x)))   # stable: price order kept
     return affordable, out
 
 
@@ -438,7 +458,8 @@ class Server:
             self.reused = True
             say(f"using the {self.alias} server another claude-alt session already has running.")
             return
-        affordable, everything = pick_gpus(self.rp, self.spec["min_vram"], self.max_price, self.spec.get("places"))
+        affordable, everything = pick_gpus(self.rp, self.spec["min_vram"], self.max_price, self.spec.get("places"),
+                                           self.spec.get("min_cuda"), self.spec.get("prefer", ()))
         if not affordable:
             if everything:
                 cheapest = everything[0]

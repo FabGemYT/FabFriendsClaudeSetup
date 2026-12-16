@@ -953,6 +953,11 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   - If `/model` changed the saved default during a lane, the launcher puts it back on exit.
     Reading `.env*`, `~/.claude/.env.local` and `~/.claude/secrets/**` is denied in lanes:
     everything a lane reads goes to that provider.
+  - IPv4 first (16 Dec): the owner's network hands out IPv6 addresses it cannot reach, Python tries them
+    first, and Windows gives each up after 21 s, so every Telegram call waited 21 s and every call
+    to Runpod's API or a pod (the relay's model requests included) 42 s. `claude-alt.py` sorts IPv4
+    first for its whole process; IPv6 is still tried after. Measured: GPU catalog 43.8 → 1.1 s,
+    Telegram 21 → 0.5 s.
   - Server money: one pod per session, deleted on exit; Runpod's `stopAt` lease (20 minutes,
     renewed every 4) stops it by itself if the launcher dies or Windows restarts; closing the
     window deletes it first; leftovers are deleted at the next start; `claude-alt server-stop`
@@ -1062,20 +1067,29 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     centres (`dataCenterIds` from the catalog's per-card list) and its start script stops before
     any download unless `RUNPOD_DC_ID` is one of them.
     The machine: the official `python:3.12-slim` (pinned; Runpod's own ComfyUI image took 3.8
-    minutes to fetch against 0.1, measured), PyTorch 2.10 for CUDA 12.8 and ComfyUI 0.48.0
-    installed at start with uv, every model file pinned to a Hugging Face revision, size-checked
-    and fetched by aria2c over 16 connections (one connection alone ran at 41 MB/s), a lock with a
-    per-session key in front (ComfyUI has none), `--disable-metadata`. A machine that cannot
+    minutes to fetch against 0.1, measured), PyTorch 2.10 and ComfyUI 0.48.0 installed at start
+    with uv (video: PyTorch for CUDA 13 on CUDA 13 hosts, since ComfyUI 0.48 turns its fast
+    kernels off below it; pictures: CUDA 12.8, unchanged), every model file pinned to a Hugging
+    Face revision, size-checked and fetched by aria2c over 16 connections (one connection alone
+    ran at 41 MB/s), a lock with a per-session key in front (ComfyUI has none),
+    `--disable-metadata`. A machine that cannot
     install or run ComfyUI says why and no further card is rented for it. Money: claude-alt's
     Server (stop-time lease, delete on exit and on window close, leftovers, `server-status`,
     `server-stop`); off after 10 idle minutes; $5 a day (`state/claude-alt/studio-spend.json`,
-    numbers only; `/limit N` raises it for the day); a card over $1/hour (images) or $2.50/hour
-    (video) waits for the owner's "yes". No prompt is written on the laptop.
+    numbers only; `/limit N` raises it for the day); a card over $1/hour (images) or $4.50/hour
+    (video) waits for the owner's "yes". Video rents an H100 first (2.1x an A100's speed for the same
+    cost per clip, measured 16 Dec, plan step 6c), an A100 when none is free. No prompt is
+    written on the laptop.
     Measured live on 16 Dec (both GPUs at once, $0.85, both deleted): an A40 ready in 1.5 minutes,
     a full-quality 1024×1024 image in 77 s (fast 768×1152 in 14 s on the first try); an A100 80 GB
     in Canada ready in 7.6 minutes (75 GB of models), a full-quality 5-second clip in 8.1 minutes
     including the first model load, a fast one in 3.1; both MP4s with H.264 video and AAC sound,
     8.7 and 4.6 MB. ComfyUI 0.48 validated the whole H3 graph, nested save settings included.
+    Speed (16 Dec, step 6c, $3.71): with CUDA 13, ComfyUI's current text encoder and video decoder
+    (61 GB a start), a full-quality 5-second clip takes 3.5 min on an H100 and 7.5 on an A100 once
+    the model is loaded (the first job on a GPU loads it: 2.1 and 3.5 min); a reference video
+    from 9 photos 6.7 min on the H100; a 15-second clip over 14.6 min. ComfyUI's INT8 attention
+    (12% faster but softer) and the 8-step Turbo LoRA (1.8x, a different picture) are not used.
 
   **The OpenRouter lane (`claude-or`) was DROPPED on 2026-08-05, deliberately. Do not rebuild it
   without re-reading this paragraph and hq log Session 21.** It worked for plain completions but
