@@ -913,7 +913,7 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   | `claude` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | everything, 99% of the time |
   | `claude-chrome` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | same, with the browser bridge on |
   | `claude-alt [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default Atomic Chat's Qwen 4 35B-A3B uncensored (Q4_K_M, 1M memory, repair add-on, 48 GB card); also `qwen38` (the video's), `qwen38-small`, `qwen38-huihui` | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
-  | `claude-alt studio` | a Telegram bot, no Claude in the loop, plain English: Qwen-Image 2.1 Uncensored Omni (pictures, photo edits), Sulphur 3 = uncensored MiniMax H3 (clips with sound, from words, a photo, two photos, or reference photos), in ComfyUI on the owner's own Runpod GPU | Runpod, per second, prepaid; $5 a day | The owner's private images and videos, from the owner's phone |
+  | `claude-alt studio` | a Telegram bot, no Claude in the loop, plain English: Qwen-Image 2.1 Uncensored Omni (pictures, photo edits), Sulphur 3 = uncensored MiniMax H3 (clips with sound, from words, a photo, two photos, or reference photos), in ComfyUI on the owner's own Runpod GPU | Runpod, per second, prepaid; $10 a day | The owner's private images and videos, from the owner's phone |
 
   **`claude-alt` (2026-12-12, the owner's decision; plan, sources and status in `hq/CLAUDE_ALT_PLAN.md`).**
   Other models inside this same harness, not through OpenRouter (The owner's call). Routes: `server` now;
@@ -1073,9 +1073,13 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     Face revision, size-checked and fetched by aria2c over 16 connections (one connection alone
     ran at 41 MB/s), a lock with a per-session key in front (ComfyUI has none),
     `--disable-metadata`. A machine that cannot
-    install or run ComfyUI says why and no further card is rented for it. Money: claude-alt's
+    install or run ComfyUI says why and no further card is rented for it. A machine that is stuck
+    (no answer 5 minutes after it is rented, or not ready after 15) is deleted and the next card
+    rented, the owner is told which and why, and `studio_start_stuck` in claude-alt's log keeps its data
+    centre, host CUDA and own start steps (plan step 6f; the video start limit is 30 minutes).
+    Money: claude-alt's
     Server (stop-time lease, delete on exit and on window close, leftovers, `server-status`,
-    `server-stop`); off after 10 idle minutes; $5 a day (`state/claude-alt/studio-spend.json`,
+    `server-stop`); off after 20 idle minutes; $10 a day (`state/claude-alt/studio-spend.json`,
     numbers only; `/limit N` raises it for the day); a card over $1/hour (images) or $4.50/hour
     (video) waits for the owner's "yes". Video rents an H100 first (2.1x an A100's speed for the same
     cost per clip, measured 16 Dec, plan step 6c), an A100 when none is free. No prompt is
@@ -1089,12 +1093,14 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     (61 GB a start), a full-quality 5-second clip takes 3.5 min on an H100 and 7.5 on an A100 once
     the model is loaded (the first job on a GPU loads it: 2.1 and 3.5 min); a reference video
     from 9 photos 6.7 min on the H100; a 15-second clip over 14.6 min. ComfyUI's INT8 attention
-    (12% faster but softer) is not used. Clips of 10 seconds or more (The owner's choices, steps 6d and
-    6e) use the fast mode: the official templates' Turbo LoRA (`fl2v_turbo_8step_v1.0`) at their 8
-    steps, about 4 minutes for 10 seconds and 9 for 15 on the H100; reference video the R2V
-    template's own (`ref2v_turbo_4step_v0.1`) at its 4 steps, about 4 and 8 (all fitted, not yet
-    timed; ComfyUI's guide warns faces and poses can drift from the photos there, the owner's trade).
-    5 to 9 seconds stay at 20 steps. Sulphur 3 is a pruned build: a LoRA made on the full H3
+    (12% faster but softer) is not used. Every clip uses the fast mode (The owner's choices, steps 6d to
+    6f): the official templates' Turbo LoRA (`fl2v_turbo_8step_v1.0`) at their 8 steps; reference
+    video the R2V template's own (`ref2v_turbo_4step_v0.1`) at its 4 steps (ComfyUI's guide warns
+    faces and poses can drift from the photos there, the owner's trade). "quality mode" in the owner's words gets
+    the full 20 steps for that clip. A GPU rented for a reference video fetches the reference
+    model at start. Measured on an H100 (16 Dec, step 6f): 15 seconds in 9.35 minutes, a
+    10-second reference clip in 3.75; video starts took 2.3 to 10.8 minutes, host by host.
+    Sulphur 3 is a pruned build: a LoRA made on the full H3
     (lightx2v's Turbo v1.2, the one step 6c timed) loses its AdaLN layers on it, so check a LoRA's
     tensor shapes against `s3.safetensors` (or `s3_ref2va`) before using one.
 

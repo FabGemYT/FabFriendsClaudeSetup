@@ -102,6 +102,8 @@ class Fake:
         self.extra_state = ""       # the lock's /extra: "" (not asked yet), downloading, ready, failed: ...
         self.extra_polls = 0
         self.extra_fail = False
+        self.silent_pods = set()    # machines whose lock never answers (Runpod never started them)
+        self.stuck_pods = set()     # machines whose lock says "downloading" for ever
 
 
 FAKE = Fake()
@@ -230,11 +232,14 @@ class Handler(BaseHTTPRequestHandler):
             rec = FAKE.pods.get(pod)
             n = int(pod[3:]) - 1
             key = ((FAKE.created[n] if n < len(FAKE.created) else {}).get("env") or {}).get("STUDIO_KEY")
-        if not rec or rec.get("status") != "RUNNING":
+        if not rec or rec.get("status") != "RUNNING" or pod in FAKE.silent_pods:
             return self._send(502, {"error": "no listener"})
         if self.headers.get("authorization") != f"Bearer {key}":
             return self._send(401, {"error": "locked"})
         if path == "/health":
+            if pod in FAKE.stuck_pods:
+                return self._send(503, {"state": "downloading", "place": "EUR-NO-2",
+                                        "timeline": ["0s starting", "1s downloading", "88s got minimax_h3_audio_vae_fp32.safetensors"]})
             if FAKE.comfy_fail_state:
                 return self._send(503, {"state": FAKE.comfy_fail_state, "place": FAKE.place})
             with FAKE.lock:
@@ -382,7 +387,9 @@ class Handler(BaseHTTPRequestHandler):
                 if FAKE.die_first > 0:
                     FAKE.die_first -= 1
                     status = "EXITED"
-                pod = {"id": pid, "name": body["name"], "status": status, "cost": cost, "stopAt": body.get("stopAt")}
+                pod = {"id": pid, "name": body["name"], "status": status, "cost": cost, "stopAt": body.get("stopAt"),
+                       "dataCenterId": (body.get("dataCenterIds") or [None])[0], "cudaVersion": "13.0",
+                       "runtime": None if pid in FAKE.silent_pods else {"uptime": 30}}
                 FAKE.pods[pid] = pod
                 FAKE.created.append(body)
                 return self._send(201, pod)
@@ -1034,6 +1041,12 @@ def test_studio_machine_is_locked_pinned_and_placed():
           "locked, never restarted, no SSH or Jupyter, leased, named for server-status")
     ib = ST.pod_body(CA, "studio-image", ST.KINDS["image"], {"id": "NVIDIA A40", "cloud": "SECURE", "price": 0.59}, "k")
     check("dataCenterIds" not in ib and ib["env"]["STUDIO_PLACES"] == "", "images may run anywhere")
+    early = ST.pod_body(CA, "studio-video", ST.KINDS["video"], a100, "key-1", True)
+    check("STUDIO_EXTRA_AT_BOOT" not in vb["env"] and early["env"]["STUDIO_EXTRA_AT_BOOT"] == "1"
+          and "STUDIO_EXTRA_AT_BOOT" not in ST.pod_body(CA, "studio-image", ST.KINDS["image"],
+                                                        {"id": "NVIDIA A40", "cloud": "SECURE", "price": 0.59}, "k", True)["env"]
+          and 'if [ "${STUDIO_EXTRA_AT_BOOT:-}" = 1 ] && [ -f /tmp/studio-extra.sh ]' in early["entrypoint"][2],
+          "the reference model at start: only when asked, only where there is one, and the script knows the flag")
     try:
         ST.pod_body(CA, "studio-video", ST.KINDS["video"], {"id": "x", "name": "x", "cloud": "SECURE", "price": 1}, "k")
         raise AssertionError("a video card with no allowed data centre must not deploy (an empty list means anywhere)")
@@ -1152,6 +1165,11 @@ def test_studio_lock_needs_the_key_and_forwards():
               "no reference script on this machine (images): none; and locked")
         extra_sh.write_text(f"import time\ntime.sleep(0.3)\nopen({str(extra_state)!r}, 'w').write('ready')\n", encoding="utf-8")
         check(json.loads(get("/extra")[1])["state"] == "idle", "not asked yet: idle, nothing started")
+        extra_state.write_text("downloading", encoding="utf-8")   # what the start script writes when it fetches at boot
+        check(json.loads(get("/extra", data=b"{}")[1])["state"] == "downloading", "fetched at start: asking does not start it again")
+        time.sleep(0.6)
+        check(json.loads(get("/extra")[1])["state"] == "downloading", "nothing else was started (the stand-in would say ready)")
+        extra_state.unlink()
         status, body = get("/extra", data=b"{}")
         check(status == 200 and json.loads(body)["state"] == "downloading", f"asked: it starts: {body}")
         check(json.loads(get("/extra", data=b"{}")[1])["state"] == "downloading", "asked again while it runs: not started twice")
@@ -1195,7 +1213,8 @@ def test_studio_image_job_end_to_end_then_idle_off():
     st.janitor_once(now=time.time() + 11 * 60)
     check(FAKE.pods == {} and not st.servers and "off after 10 idle minutes" in texts(), f"off after 10 idle minutes: {texts()[-300:]}")
     spent, limit = st.spend.get()
-    check(spent > 0 and limit == 5.0, f"the cost is booked against $5 a day: {spent} {limit}")
+    check(spent > 0 and limit == 10.0, f"the cost is booked against $10 a day: {spent} {limit}")
+    check(ST.IDLE_MIN == 20 and ST.DAILY_LIMIT == 10.0, "the owner's settings (16 Dec): GPU off after 20 idle minutes, $10 a day")
     on_disk = " ".join(p.read_text(encoding="utf-8", errors="replace") for p in (TMP / ".claude" / "state").rglob("*") if p.is_file())
     check("red fox" not in on_disk and "second idea" not in on_disk, "no prompt is written to the laptop")
 
@@ -1230,8 +1249,8 @@ def test_studio_video_runs_only_in_allowed_places_and_asks_before_a_dearer_card(
     check(FAKE.catalog_queries and all("minCudaVersion=13.0" in q for q in FAKE.catalog_queries),
           f"the video catalog asks for CUDA 13 hosts: {FAKE.catalog_queries[:2]}")
     g = FAKE.comfy_prompts[0]
-    check("11" not in g and g["8"]["inputs"]["steps"] == 20 and g["5"]["inputs"]["length"] == 124,
-          "always full quality, 5 seconds by default")
+    check(g["11"]["inputs"]["lora_name"] == ST.VID_TURBO and g["8"]["inputs"]["steps"] == 8 and g["5"]["inputs"]["length"] == 124,
+          "the fast mode, 5 seconds by default")
     vid = sent("sendVideo")
     check(vid and vid[0]["video"] == 3108 and vid[0]["duration"] == "5" and vid[0]["supports_streaming"] == "true"
           and (vid[0]["width"], vid[0]["height"]) == ("1344", "768"), f"the clip arrives as a streamable video, its size read from it: {vid}")
@@ -1287,12 +1306,14 @@ def test_studio_big_clip_is_made_smaller_without_generating_again():
 def test_studio_limit_status_and_errors():
     FAKE.gpus = [GPU_A40]
     st = new_studio()
-    st.spend.add(5.01)
+    st.spend.add(10.01)
     st.handle(The owner's("a lighthouse"))
     st.work_once(0.5)
-    check(FAKE.created == [] and "limit of $5.00 is reached" in texts(), "over the daily limit: nothing starts")
-    st.handle(The owner's("/limit 10"))
-    check(st.spend.get()[1] == 10.0 and "limit is now $10.00" in texts(), "/limit raises today's limit")
+    check(FAKE.created == [] and "limit of $10.00 is reached" in texts() and "Send /limit 20 to allow up to $20 today" in texts(),
+          f"over the daily limit: nothing starts, and the next step is offered: {texts()}")
+    st.handle(The owner's("/limit 20"))
+    check(st.spend.get()[1] == 20.0 and "limit is now $20.00" in texts() and "back to $10 tomorrow" in texts(),
+          "/limit raises today's limit")
     FAKE.comfy_error = True
     st.handle(The owner's("a lighthouse"))
     st.work_once(0.5)
@@ -1332,7 +1353,8 @@ def test_studio_a_machine_that_cannot_start_is_not_retried():
     st.work_once(0.5)
     check(len(FAKE.created) == 1 + CA.MAX_MACHINES and FAKE.pods == {},
           f"a download failure may be the network: the next cards are tried, then it stops: {len(FAKE.created)}")
-    check("could be made ready" in texts(), f"and says so: {texts()[-300:]}")
+    check("No image GPU would start this time." in texts() and "in Canada: a model file did not download." in texts()
+          and "nothing is running" in texts(), f"and says so, card by card: {texts()[-300:]}")
     FAKE.comfy_fail_state = ("failed: ComfyUI did not install:   cause: error sending request for url (https://pypi.nvidia.com/"
                              "nvidia-cuda-nvrtc-cu12/...whl)   cause: operation timed out")   # seen live on 16 Dec
     st.handle(The owner's("a lighthouse"))
@@ -1522,13 +1544,14 @@ def test_studio_photo_videos_and_reference_video():
     FAKE.gpus = [GPU_A100_DC]
     st = new_studio()
     st.handle(The owner's("make it a 10 second vertical video, she turns and smiles", photo="woman"))
-    check(texts().endswith("a 10-second video with sound, starting from your photo. Fast mode, since it's 10 seconds or "
-                           "longer. It keeps your photo's shape."), f"said back: {texts()}")
+    check(texts().endswith("a 10-second video with sound, starting from your photo. It keeps your photo's shape."),
+          f"said back: {texts()}")
     st.work_once(0.5)
     g = FAKE.comfy_prompts[-1]
     check(g["5"]["class_type"] == "MiniMaxH3ImageToVideo" and g["5"]["inputs"]["first_frame"] == ["20", 0]
           and g["5"]["inputs"]["length"] == 243 and g["20"]["inputs"]["image"] == FAKE.comfy_uploads[-1][0]
           and g["11"]["inputs"]["lora_name"] == ST.VID_TURBO and g["8"]["inputs"]["steps"] == 8, "photo to video, 10 s, fast")
+    check("STUDIO_EXTRA_AT_BOOT" not in FAKE.created[0]["env"], "a GPU rented for a photo clip does not fetch the reference model")
     vid = sent("sendVideo")[-1]
     check((vid["width"], vid["height"], vid["duration"]) == ("1280", "736", "10") and "1280×736" in vid["caption"],
           f"the clip's own size: {vid}")
@@ -1550,8 +1573,9 @@ def test_studio_photo_videos_and_reference_video():
     g = FAKE.comfy_prompts[-1]
     check(g["5"]["class_type"] == "MiniMaxH3ReferenceToVideo" and g["1"]["inputs"]["unet_name"] == ST.VID_REF_UNET
           and g["5"]["inputs"]["prompt"] == "a video of me from <Picture 1> dancing on a beach in the outfit from <Picture 2>"
-          and g["8"]["inputs"]["steps"] == 20 and (g["5"]["inputs"]["width"], g["5"]["inputs"]["height"]) == (1344, 768),
-          "Sulphur's reference model; the owner's words with the model's tags; horizontal unless the owner says")
+          and g["11"]["inputs"]["lora_name"] == ST.VID_REF_TURBO and g["8"]["inputs"]["steps"] == 4
+          and (g["5"]["inputs"]["width"], g["5"]["inputs"]["height"]) == (1344, 768),
+          "Sulphur's reference model in the fast mode; the owner's words with the model's tags; horizontal unless the owner says")
     for i in range(3):
         st.handle(The owner's("a vertical video of us dancing at a party" if i == 0 else None, photo=f"x{i}", group="g4"))
     st.flush_albums(now=time.time() + 5)
@@ -1572,32 +1596,39 @@ def test_studio_photo_videos_and_reference_video():
     check(FAKE.pods == {}, "every GPU deleted")
 
 
-def test_studio_long_clips_go_fast():
+def test_studio_every_clip_is_fast_unless_quality_mode():
     plan = new_studio().plan
-    for text, photos, fast in (("a 15 second video of waves", [], True), ("an 11 second clip of rain", [], True),
-                               ("a 1 minute video of waves", [], True), ("a 10 second video of waves", [], True),
-                               ("a 9 second video of waves", [], False), ("a video of waves", [], False),
-                               ("a 15 second picture of waves", [], False),
-                               ("make it a 12 second video, she waves", ["p1"], True),
-                               ("a 15 second video that goes from the first photo to the second", ["a", "b"], True),
-                               ("a 15 second video of us dancing on a beach", ["a", "b", "c"], True),
-                               ("a 10 second video of me in this outfit", ["a", "b"], True),
-                               ("a video of me in this outfit", ["a", "b"], False)):
+    for text, photos, fast in (("a video of waves", [], True), ("a 15 second video of waves", [], True),
+                               ("a 9 second video of waves", [], True), ("a 15 second picture of waves", [], False),
+                               ("make it a video, she waves", ["p1"], True),
+                               ("a video that goes from the first photo to the second", ["a", "b"], True),
+                               ("a video of us dancing on a beach", ["a", "b", "c"], True),
+                               ("a 10 second video of waves, quality mode", [], False),
+                               ("Quality Mode: a video of me in this outfit", ["a", "b"], False),
+                               ("make it a video (quality-mode), she waves", ["p1"], False)):
         job, said = plan(text, photos)
-        check(job.fast == fast and ("Fast mode, since it's 10 seconds or longer." in said) == fast,
-              f"{text!r} with {len(photos)} photos: fast={job.fast} ({job.mode}), {said!r}")
+        quality = bool(ST.QUALITY.search(text)) and job.kind == "video"
+        check(job.fast == fast and ("Quality mode: sharper, but it takes longer." in said) == quality
+              and "Fast mode" not in said and "quality" not in job.prompt.lower(),
+              f"{text!r} with {len(photos)} photos: fast={job.fast} ({job.mode}), {said!r}, prompt {job.prompt!r}")
+    job, _ = plan("a 10 second video of waves, quality mode", [])
+    check(job.prompt == "a 10 second video of waves" and job.seconds == 10, f"the two words leave the owner's prompt: {job.prompt!r}")
+    job, said = plan("a red fox, quality mode", [])
+    check(job.kind == "image" and job.prompt == "a red fox" and not job.fast and "Quality mode" not in said,
+          "pictures always run at their own settings; the words just leave the prompt")
+    check(plan("quality mode", ["a"]) == (None, "Tell me what to make as well, for example: a sunset over the sea, quality mode."),
+          "only the two words: the owner is asked what to make")
     cm = ST.clip_minutes
-    check([cm("video", s, "H100 SXM", False, True) for s in (10, 11, 12, 13, 14, 15)] == [4, 5, 6, 7, 8, 9]
-          and cm("between", 15, "H100 SXM", True, True) == 11 and cm("from_photo", 15, "A100 80GB PCIe", False, True) == 18
-          and cm("video", 15, "H100 SXM", False) == 20 and cm("video", 9, "H100 SXM", False) == 9,
-          "fast: about 4 minutes for 10 seconds, 9 for 15 on the H100 (11 with the model's first load), the A100 2.1x")
+    check([cm("video", s, "H100 SXM", False, True) for s in (5, 7, 9, 10, 15)] == [2, 3, 4, 5, 9]
+          and cm("between", 15, "H100 SXM", True, True) == 11 and cm("from_photo", 15, "A100 80GB PCIe", False, True) == 20
+          and cm("video", 15, "H100 SXM", False) == 20,
+          "fast: about 2 minutes for 5 seconds, 9 for 15 on the H100 (9.35 measured; 11 with the first load), the A100 2.1x")
     check([cm("reference", s, "H100 SXM", False, True) for s in (10, 15)] == [4, 8] and cm("reference", 15, "H100 SXM", False) == 40,
-          "reference video, fast: about 4 and 8 minutes (40 at full quality)")
+          "reference video, fast: about 4 and 8 minutes (40 in quality mode)")
     FAKE.gpus = [GPU_H100_IN]
     st = new_studio()
     st.handle(The owner's("a 15 second video of a fisherman rowing out at sunrise, gulls calling"))
-    check(texts().endswith("a 15-second horizontal video with sound. Fast mode, since it's 10 seconds or longer."),
-          f"said back: {texts()}")
+    check(texts().endswith("a 15-second horizontal video with sound."), f"said back: {texts()}")
     st.work_once(0.5)
     g = FAKE.comfy_prompts[-1]
     check(g["5"]["inputs"]["length"] == 362 and g["1"]["inputs"]["unet_name"] == ST.VID_UNET
@@ -1615,8 +1646,8 @@ def test_studio_long_clips_go_fast():
     st.handle(The owner's("a 12 second video of me from photo 1 dancing in the outfit from photo 2", photo="me", group="g8"))
     st.handle(The owner's(None, photo="outfit", group="g8"))
     st.flush_albums(now=time.time() + 5)
-    check("a 12-second horizontal video with sound, with the people and things in your 2 photos. Fast mode, since it's 10 "
-          "seconds or longer." in texts(), f"reference video, said back: {texts()}")
+    check(texts().endswith("a 12-second horizontal video with sound, with the people and things in your 2 photos."),
+          f"reference video, said back: {texts()}")
     st.work_once(0.5)
     g = FAKE.comfy_prompts[-1]
     check(g["5"]["class_type"] == "MiniMaxH3ReferenceToVideo" and g["1"]["inputs"]["unet_name"] == ST.VID_REF_UNET
@@ -1626,14 +1657,70 @@ def test_studio_long_clips_go_fast():
     check("Reference-video model ready" in texts() and "Making it now, about 6 minutes" in texts()
           and "· fast ·" in sent("sendVideo")[-1]["caption"], f"its model is fetched first; its time; the caption: {texts()}")
     FAKE.tg_calls.clear()
-    st.handle(The owner's("a 9 second video of the same harbour at noon"))
+    st.handle(The owner's("a 9 second video of the same harbour at noon, quality mode"))
     st.work_once(0.5)
     g = FAKE.comfy_prompts[-1]
     check("11" not in g and g["8"]["inputs"]["steps"] == 20 and g["5"]["inputs"]["length"] == 226
-          and "Fast mode" not in texts() and "about 9 minutes" in texts() and "· fast" not in sent("sendVideo")[-1]["caption"],
-          f"9 seconds stays at full quality; the model is loaded by now: {texts()}")
+          and g["5"]["inputs"]["prompt"] == "a 9 second video of the same harbour at noon"
+          and "Quality mode: sharper, but it takes longer." in texts() and "about 9 minutes" in texts()
+          and "· fast" not in sent("sendVideo")[-1]["caption"], f"quality mode: 20 steps, the full time: {texts()}")
     st.stop(final=True)
     check(FAKE.pods == {}, "every GPU deleted")
+
+
+def test_studio_stuck_gpu_is_replaced():
+    saved = ST.ALIVE_SEC, ST.MACHINE_SEC, ST.KINDS["video"]["ready_sec"]
+    ST.ALIVE_SEC, ST.MACHINE_SEC, ST.KINDS["video"]["ready_sec"] = 1.0, 2.5, 30
+    st = new_studio()
+    try:
+        FAKE.gpus = [GPU_H100_IN, GPU_A100_DC]
+        FAKE.silent_pods = {"pod1"}            # Runpod never starts this H100: its lock never answers
+        st.handle(The owner's("a video of me dancing in this outfit", photo="me", group="s1"))
+        st.handle(The owner's(None, photo="outfit", group="s1"))
+        st.flush_albums(now=time.time() + 5)
+        check(st.work_once(0.5), "the job ran")
+        check([b["gpu"]["id"] for b in FAKE.created] == ["NVIDIA H100 80GB HBM3", "NVIDIA A100 80GB PCIe"] and "pod1" not in FAKE.pods,
+              f"the silent H100 is deleted and the next card rented: {[b['gpu']['id'] for b in FAKE.created]}")
+        check(all(b["env"].get("STUDIO_EXTRA_AT_BOOT") == "1" for b in FAKE.created)
+              and "Starting the video GPU, about 8 to 11 minutes the first time. The reference-video model downloads with it"
+              in texts(), "rented for a reference video: each machine fetches the reference model at start, and the owner is told")
+        check("H100 SXM in India: no answer from it after" in texts() and "Runpod had not started it, so I deleted it. Trying "
+              "another video GPU now." in texts() and "Video GPU ready" in texts() and sent("sendVideo"),
+              f"the owner is told, and the clip still comes: {texts()}")
+        logged = [json.loads(x) for x in (TMP / ".claude" / "state" / "claude-alt" / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+        stuck = [x for x in logged if x["event"] == "studio_start_stuck"]
+        check(len(stuck) == 1 and stuck[0]["place"] == "AP-IN-1" and stuck[0]["host_cuda"] == "13.0" and stuck[0]["uptime"] is None
+              and stuck[0]["why"].startswith("no answer from it"), f"the log says where and why: {stuck}")
+        check(not CA.FAILED_GPUS.exists() or "H100" not in CA.FAILED_GPUS.read_text(encoding="utf-8"),
+              "one stuck H100 does not push every H100 back for six hours")
+        st.stop(final=False)
+        FAKE.tg_calls.clear()
+        FAKE.silent_pods, FAKE.stuck_pods = set(), {"pod3"}   # this H100 downloads for ever; the A100 after it is slow but in time
+        FAKE.comfy_health, FAKE.comfy_ready_after = 0, 5
+        st.handle(The owner's("a 15 second video of waves at dawn"))
+        check(st.work_once(0.5) and sent("sendVideo"), "the clip comes")
+        check(len(FAKE.created) == 4 and FAKE.created[3]["gpu"]["id"] == "NVIDIA A100 80GB PCIe"
+              and "STUDIO_EXTRA_AT_BOOT" not in FAKE.created[3]["env"], "the slow A100 is kept: four machines in all, no extra fetch")
+        check("H100 SXM in Norway: not ready after" in texts() and "still downloading, so I deleted it" in texts(),
+              f"stuck downloading: the owner is told where: {texts()}")
+        stuck = [json.loads(x) for x in (TMP / ".claude" / "state" / "claude-alt" / "log.jsonl").read_text(encoding="utf-8").splitlines()
+                 if '"studio_start_stuck"' in x]
+        check(stuck[-1]["state"] == "downloading" and "88s got minimax_h3_audio_vae_fp32.safetensors" in stuck[-1]["steps"],
+              f"the machine's own steps are kept: {stuck[-1]}")
+        st.stop(final=False)
+        FAKE.tg_calls.clear()
+        FAKE.stuck_pods = {"pod5", "pod6"}
+        before = st.spend.get()[0]
+        st.handle(The owner's("a video of waves"))
+        st.work_once(0.5)
+        check("No video GPU would start this time. H100 SXM in Norway: not ready after" in texts()
+              and "A100 80GB PCIe in Norway: not ready after" in texts()
+              and "Everything I started is deleted; nothing is running. Send it again to try fresh GPUs." in texts()
+              and not sent("sendVideo") and FAKE.pods == {} and not st.servers, f"all stuck: every card named, nothing left: {texts()}")
+        check(st.spend.get()[0] > before, "what the stuck machines cost is booked")
+    finally:
+        ST.ALIVE_SEC, ST.MACHINE_SEC, ST.KINDS["video"]["ready_sec"] = saved
+        st.stop(final=True)
 
 
 def test_studio_album_arrives_through_the_poller():
@@ -1671,7 +1758,8 @@ if __name__ == "__main__":
                test_studio_command_runs_from_any_folder_and_cleans_up,
                test_studio_plain_english_is_understood_without_accidents, test_studio_photo_graphs_follow_the_makers_workflows,
                test_studio_photo_edit_end_to_end, test_studio_albums_replies_and_waiting_photos,
-               test_studio_photo_videos_and_reference_video, test_studio_long_clips_go_fast,
+               test_studio_photo_videos_and_reference_video, test_studio_every_clip_is_fast_unless_quality_mode,
+               test_studio_stuck_gpu_is_replaced,
                test_studio_album_arrives_through_the_poller):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)

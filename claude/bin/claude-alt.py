@@ -467,7 +467,7 @@ class Server:
                          f"${cheapest['price']:.2f}/hour, over your ${self.max_price:.2f} limit. Nothing was started. "
                          f"Run again with --max-price {cheapest['price']:.2f} to accept it.")
             sys.exit("claude-alt: Runpod has no suitable GPU free right now. Nothing was started; try again in a few minutes.")
-        deadline = time.time() + READY_TIMEOUT_SEC
+        deadline = time.time() + (self.spec.get("ready_sec") or READY_TIMEOUT_SEC)   # the studio's video: 25 min
         last_error, machines = None, 0
         for gpu in affordable[:8]:
             if machines >= MAX_MACHINES or time.time() >= deadline:

@@ -4,10 +4,10 @@
 Start it with `claude-alt studio` from any folder and leave the window open. Then message the
 studio bot in plain English: an idea makes a picture, the word "video" makes a clip with sound,
 and photos are edited, combined, turned into a clip or put into a new scene. Nothing runs and
-nothing is billed until a message arrives. The GPU is deleted after 10 idle minutes, on /stop,
+nothing is billed until a message arrives. The GPU is deleted after 20 idle minutes, on /stop,
 when this window closes, and by Runpod's stop timer within 20 minutes if the laptop dies.
 
-Models, licences and the reasons for every choice: hq/CLAUDE_ALT_PLAN.md, steps 6 to 6e.
+Models, licences and the reasons for every choice: hq/CLAUDE_ALT_PLAN.md, steps 6 to 6f.
 claude-alt.py loads this file and passes itself in; its Server, Runpod and helpers are reused
 unchanged. Standard library only. Tests: bin/test-claude-alt.py (fake Telegram, ComfyUI, Runpod).
 """
@@ -27,7 +27,7 @@ import urllib.request
 import uuid
 
 TELEGRAM_API = os.environ.get("CLAUDE_ALT_TELEGRAM_API", "https://api.telegram.org")
-IDLE_MIN = float(os.environ.get("CLAUDE_ALT_STUDIO_IDLE_MIN", "10"))       # GPU off after this many idle minutes
+IDLE_MIN = float(os.environ.get("CLAUDE_ALT_STUDIO_IDLE_MIN", "20"))       # GPU off after this many idle minutes
 POLL_SEC = float(os.environ.get("CLAUDE_ALT_STUDIO_POLL_SEC", "3"))         # how often a running job is checked
 LONG_POLL = int(os.environ.get("CLAUDE_ALT_STUDIO_LONG_POLL", "25"))        # Telegram long-poll seconds
 MAX_UPLOAD = int(os.environ.get("CLAUDE_ALT_STUDIO_MAX_UPLOAD", "49000000"))  # Telegram: 50 MB a file from a bot
@@ -35,7 +35,12 @@ MAX_DOWNLOAD = 20 * 1024 * 1024   # Telegram: a bot may download files of up to 
 ALBUM_SEC = 2.0           # an album's photos arrive as separate messages; the rest come within this
 MAX_EDIT_PHOTOS = 4       # photos combined into one picture
 MAX_REF_PHOTOS = 9        # MiniMax H3 reference video takes up to nine pictures
-DAILY_LIMIT = 5.00
+DAILY_LIMIT = 10.00
+# A machine that is stuck while starting is deleted and the next card rented (step 6f): no answer
+# from it this long after it is rented (its container began 5 to 10 s after renting, measured), or
+# not ready this long after (starts took 2.3 to 8.1 minutes, 10.8 with the reference model too).
+ALIVE_SEC = float(os.environ.get("CLAUDE_ALT_STUDIO_ALIVE_SEC", "300"))
+MACHINE_SEC = float(os.environ.get("CLAUDE_ALT_STUDIO_MACHINE_SEC", "900"))
 PENDING_MIN = 15          # a "reply yes" question, and photos waiting for words, expire after this
 PORT = 8188               # the lock listens here; ComfyUI itself only on the pod's 127.0.0.1:8189
 
@@ -77,11 +82,11 @@ VID_UNET = "s3.safetensors"
 VID_CLIP = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 VID_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
 VID_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
-# The official H3 templates' Turbo LoRA: clips of 10 seconds or more (steps 6d, 6e). It fits every
+# The official H3 templates' Turbo LoRA: every clip unless "quality mode" (steps 6d-6f). It fits every
 # layer of Sulphur 3, a pruned build; lightx2v's newer v1.2 does not (51 of its 259 layers are skipped).
 VID_TURBO = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
 VID_REF_UNET = "s3_ref2va.safetensors"          # Sulphur 3's own reference-video model
-# The official R2V template's speed LoRA, for reference videos of 10 seconds or more (step 6e).
+# The official R2V template's speed LoRA, for reference videos unless "quality mode" (steps 6e, 6f).
 VID_REF_TURBO = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
 
 KINDS = {
@@ -101,11 +106,13 @@ KINDS = {
         "alias": "studio-video", "hf": SULPHUR[0], "noun": "clip", "port": PORT,
         "about": "Sulphur 3, uncensored MiniMax H3 (61 GB of model files)",
         "min_vram": 80, "max_price": 4.50, "disk": 150, "places": PLACES, "first_wait": "about 6 to 8 minutes",
+        "first_wait_reference": "about 8 to 11 minutes",   # its 42 GB model comes at start too (step 6f)
         # ComfyUI 0.48 runs its fast kernels only on PyTorch for CUDA 13 ("Performance will be terrible
         # with PyTorch CUDA versions below 13.0"), so only hosts whose driver runs CUDA 13. The H100
         # first: 2.1x the A100's speed for the same cost per clip (step 6c, 16 Dec); the A100 when no
         # H100 is free.
         "torch_cuda": "cu130", "min_cuda": "13.0", "prefer": ("H100",),
+        "ready_sec": 30 * 60,   # room for a second card after a stuck one (step 6f; claude-alt's default is 20)
         "files": [
             (f"diffusion_models/{VID_UNET}", 40225724328, hf(*SULPHUR, VID_UNET)),
             (f"text_encoders/{VID_CLIP}", 15687142551, hf(*H3, f"text_encoders/{VID_CLIP}")),
@@ -539,6 +546,12 @@ get() {
 GET
 . /tmp/studio-get.sh
 __EXTRA_SCRIPT__
+# Reference video's model too, beside the rest, when the job that rented this machine is a
+# reference video; the lock reports it as if asked, and does not start it again.
+if [ "${STUDIO_EXTRA_AT_BOOT:-}" = 1 ] && [ -f /tmp/studio-extra.sh ]; then
+  echo downloading > /tmp/studio-extra-state
+  bash /tmp/studio-extra.sh < /dev/null > /dev/null 2>&1 &
+fi
 # Up to three tries with long network timeouts: on 16 Dec one machine timed out fetching a single
 # NVIDIA wheel and the whole start failed. What a try already fetched is not fetched again.
 install() {
@@ -603,7 +616,7 @@ def start_script(spec):
             .replace("__TORCH_CUDA__", spec.get("torch_cuda", "cu128")))
 
 
-def pod_body(ca, alias, spec, gpu, key):
+def pod_body(ca, alias, spec, gpu, key, extra_at_boot=False):
     body = {
         "name": f"{ca.POD_PREFIX}{alias}-{dt.datetime.now().strftime('%m%d-%H%M%S')}"[:60],
         "image": IMAGE,
@@ -622,6 +635,8 @@ def pod_body(ca, alias, spec, gpu, key):
         if not gpu.get("dcs"):   # an empty list would mean "any data centre"
             raise RuntimeError(f"{gpu.get('name')} is not in stock in an allowed data centre")
         body["dataCenterIds"] = list(gpu["dcs"])
+    if extra_at_boot and spec.get("extra"):
+        body["env"]["STUDIO_EXTRA_AT_BOOT"] = "1"
     return body
 
 
@@ -640,6 +655,10 @@ class StudioError(Exception):
 class StartFailed(Exception):
     """The machine reports a failure another machine would repeat (ComfyUI would not install or
     run): stop here instead of renting the next card."""
+
+
+class Stalled(Exception):
+    """A new machine that never answered: deleted, and the next card rented (step 6f)."""
 
 
 # An install that failed on the network is that machine's connection, not the packages: the next
@@ -661,11 +680,52 @@ def server_class(ca):
             self.pull_sec = None    # rented to container start: Runpod fetching the image
             self.extra_ready = False   # reference video's model is on this machine
             self.warm = False       # a job has run here, so the model is loaded
+            self.prefetch_extra = False   # the job renting it is a reference video: its model comes at start
+            self.notify = None      # tells the owner when a stuck machine is replaced
+            self.stuck = []         # each replaced or failed machine, in the owner's words
+            self.answered, self.state, self.dc, self.host_cuda, self.uptime = False, "", None, None, None
 
         def make_pod_body(self, gpu):
             if self._stop.is_set():
                 raise RuntimeError("the studio stopped this start")
-            return pod_body(ca, self.alias, self.spec, gpu, self.key)
+            return pod_body(ca, self.alias, self.spec, gpu, self.key, self.prefetch_extra)
+
+        def _wait_ready(self, deadline):
+            """claude-alt's wait, with step 6f's limits for each machine: no answer from it after
+            ALIVE_SEC, or not ready after MACHINE_SEC, and it is "stalled": claude-alt deletes it and
+            rents the next card (not booked as a failed card type), while time is left for one."""
+            self.answered, self.state, self.timeline = False, "", []
+            self.dc, self.host_cuda, self.uptime = None, None, None
+            try:
+                result = super()._wait_ready(min(deadline, (self.started or time.time()) + MACHINE_SEC))
+                why = (f"not ready after {self.minutes():.0f} minutes" if result == "timeout" else
+                       self.state.replace("failed: ", "", 1) if self.state.startswith("failed") else
+                       "it stopped while starting" if result == "gone" else None)
+            except Stalled as e:
+                result, why = "timeout", str(e)
+            if result == "ready":
+                return result
+            retry = result == "timeout" and time.time() + ALIVE_SEC < deadline
+            self.note_stuck(why, tell=retry or result == "gone")
+            return "stalled" if retry else result
+
+        def minutes(self):
+            return (time.time() - self.started) / 60 if self.started else 0.0
+
+        def note_stuck(self, why, tell):
+            gpu = (self.gpu or {}).get("name") or "the GPU"
+            where = self.place or self.dc
+            doing = {"downloading": "still downloading", "loading": "still loading the model",
+                     "starting": "still starting"}.get(self.state, "")
+            said = f"{gpu} in {country(where)}" if where else gpu
+            said += f": {why}" + (f", {doing}" if doing else "")
+            self.stuck.append(said)
+            ca.say(f"  {said}")
+            ca.log("studio_start_stuck", kind=self.kind, gpu=gpu, place=where, host_cuda=self.host_cuda,
+                   state=self.state, why=why, minutes=round(self.minutes(), 1), uptime=self.uptime,
+                   steps=self.timeline[-12:])
+            if tell and self.notify:
+                self.notify(said)
 
         def _health(self):
             if self._stop.is_set():
@@ -675,6 +735,7 @@ def server_class(ca):
             try:
                 with urllib.request.urlopen(req, timeout=20) as r:
                     info = json.load(r) or {}
+                    self.answered = True
                     self.place = info.get("place") or self.place
                     self.timeline = [x for x in info.get("timeline") or [] if x]
                     if str(info.get("boot") or "").isdigit() and self.started:
@@ -686,8 +747,10 @@ def server_class(ca):
                         info = json.loads(e.read() or b"{}")
                     except ValueError:
                         info = {}
+                    self.answered = True
                     self.place = info.get("place") or self.place
-                    state = str(info.get("state"))
+                    self.timeline = [x for x in info.get("timeline") or [] if x] or self.timeline
+                    state = self.state = str(info.get("state"))
                     if state.startswith("failed"):
                         ca.say(f"  the machine reports: {state}")
                         ca.log("studio_start_failed", kind=self.kind, reason=state[:400])
@@ -700,10 +763,16 @@ def server_class(ca):
             try:
                 pod = self.rp.pod(self.pod_id)
             except RuntimeError:
-                return "starting", None
-            if not pod or pod.get("status") in ("TERMINATED", "EXITED", "ERROR"):
+                pod = {}    # Runpod did not answer either: as a machine that has not answered yet
+            if pod is None or pod.get("status") in ("TERMINATED", "EXITED", "ERROR"):
                 return "gone", None
-            return "starting", (pod.get("runtime") or {}).get("uptime")
+            self.dc = pod.get("dataCenterId") or self.dc
+            self.host_cuda = pod.get("cudaVersion") or self.host_cuda
+            self.uptime = (pod.get("runtime") or {}).get("uptime")
+            if not self.answered and self.minutes() * 60 >= ALIVE_SEC:
+                raise Stalled(f"no answer from it after {ALIVE_SEC / 60:.0f} minutes"
+                              + ("; Runpod had not started it" if pod and self.uptime is None else ""))
+            return "starting", self.uptime
 
         def cost_so_far(self):
             run = self.price * (time.time() - self.started) / 3600 if self.pod_id and self.started else 0.0
@@ -824,15 +893,15 @@ MODES = ("image", "edit", "video", "from_photo", "between", "reference")
 # its first one loading its own model). An A100 took 2.1x as long. The first clip on a new GPU
 # also loads the model (2 minutes on the H100, 3.5 on the A100).
 MINUTES = {"video": 3.5, "from_photo": 3.5, "between": 3.5, "reference": 7}
-# The fast mode's share of a full clip's time. 8 steps (step 6d): fitted so a 15-second clip on the
-# H100 comes to about 8.6 minutes (6c measured 46 s of a clip outside the sampling steps and 8.2 s
-# a step, and a step of 15 seconds is 5.7 times the work of one of 5). Reference video, 4 steps
-# (step 6e): an estimate, about 6 minutes for 15 seconds from 6c's 9-photo clip; 0.2 says 8, since
-# its MINUTES includes its model's first load.
-FAST_SHARE = {"video": 0.43, "from_photo": 0.43, "between": 0.43, "reference": 0.2}
-# Clips this long or longer go fast, reference video too (The owner's choices, 16 Dec: "turbo is fine i
-# guess, i need speed", "use turbo there too i want speed", and yes to 10-second clips).
-FAST_FROM = 10
+# The fast mode's share of a full clip's time, from step 6f's live check on an H100: a 15-second
+# clip took 9.35 minutes at 8 steps (0.47 says 9.4); a 10-second reference clip from 5 pictures
+# 3.75, its model's first load included (0.2 says 4.1).
+FAST_SHARE = {"video": 0.47, "from_photo": 0.47, "between": 0.47, "reference": 0.2}
+# Every clip goes fast, reference video too (The owner's choices, 16 Dec: "turbo is fine i guess, i need
+# speed", "use turbo there too i want speed", yes to 10 seconds, then "of course" to everything);
+# these two words in the owner's request ask for the full settings instead ("something that we don't
+# often use"). They are taken out of the words the model gets.
+QUALITY = re.compile(r"\bquality[ -]?mode\b", re.I)
 
 
 def clip_minutes(mode, seconds, gpu, first, fast=False):
@@ -850,7 +919,7 @@ class Job:
     def __init__(self, mode, prompt, photos=(), shape=None, seconds=5, gen=0, fast=False):
         self.mode, self.prompt, self.photos, self.seconds, self.gen = mode, prompt, list(photos), seconds, gen
         self.kind = "image" if mode in ("image", "edit") else "video"
-        self.fast = fast         # the makers' speed LoRAs: clips of FAST_FROM seconds or more; pictures never
+        self.fast = fast         # the makers' speed LoRAs: every clip unless "quality mode"; pictures never
         self.shape = shape       # None: the photo decides
         self.width, self.height = SIZES[self.kind][shape] if shape else (None, None)
         self.max_price = None    # set when the owner said yes to a dearer card
@@ -868,8 +937,8 @@ HELP = ("🎨 STUDIO\n\n"
         "Just say what you want.\n"
         "• \"a lighthouse in a storm\" makes a picture.\n"
         "• Say video, clip or animate for a video with sound: \"a 10 second vertical video of a sailboat at sunset\".\n"
-        "• Shape: vertical, horizontal or square. Length: 5 to 15 seconds. 10 seconds or longer uses the "
-        "fast mode, about twice as quick.\n\n"
+        "• Shape: vertical, horizontal or square. Length: 5 to 15 seconds.\n"
+        "• Videos are made in the fast mode. Add \"quality mode\" for a sharper one that takes longer.\n\n"
         "With photos:\n"
         "• One photo and a change: \"make it night, add rain\".\n"
         "• Up to 4 photos for one picture: \"put the man from photo 1 in the room from photo 2\".\n"
@@ -880,7 +949,7 @@ HELP = ("🎨 STUDIO\n\n"
         "• Reply to any picture to change it or make it a video.\n\n"
         "/status: what's running and today's spend\n"
         "/stop: turn the GPU off now\n"
-        "/limit 10: allow up to $10 today\n\n"
+        "/limit 20: allow up to $20 today\n\n"
         "Video tip: write it like a film shot: who, what happens, the camera, the sounds, any words spoken.")
 
 
@@ -991,7 +1060,7 @@ class Studio:
         elif cmd == "/limit":
             m = re.fullmatch(r"\$?(\d{1,4}(?:\.\d{1,2})?)", rest)
             if not m:
-                self.reply("Send /limit and a number of dollars, for example /limit 10.")
+                self.reply("Send /limit and a number of dollars, for example /limit 20.")
             else:
                 self.spend.set_limit(float(m.group(1)))
                 self.reply(f"✅ Today's limit is now ${float(m.group(1)):.2f}. It goes back to ${DAILY_LIMIT:.0f} tomorrow.")
@@ -1043,6 +1112,11 @@ class Studio:
 
     def plan(self, text, photos, force=None):
         """(job, what was understood, in the owner's words), or (None, why not)."""
+        quality = bool(QUALITY.search(text))
+        if quality:
+            text = re.sub(r"\(\s*\)", "", re.sub(r"\s{2,}", " ", QUALITY.sub(" ", text))).strip(" ,.;:-")
+            if not text:
+                return None, "Tell me what to make as well, for example: a sunset over the sea, quality mode."
         kind, seconds, shape, transition, capped = understand(text, force)
         n = len(photos)
         if kind == "image":
@@ -1073,11 +1147,11 @@ class Studio:
             "reference": f"🎬 Got it: a {s} {SHAPE_WORDS.get(shape)} video with sound, with the people and things in "
                          f"your {n} photos.",
         }[mode]
-        fast = kind == "video" and seconds >= FAST_FROM
+        fast = kind == "video" and not quality
         if kind == "video" and capped:
             said += " 15 seconds is the longest it makes."
-        if fast:
-            said += f" Fast mode, since it's {FAST_FROM} seconds or longer."
+        if kind == "video" and quality:
+            said += " Quality mode: sharper, but it takes longer."
         if ignored:
             said += " It keeps your photo's shape."
         return Job(mode, prompt, photos, shape, seconds, fast=fast), said
@@ -1142,7 +1216,7 @@ class Studio:
         total, limit = self.today()
         if total >= limit:
             self.reply(f"⚠️ Today's limit of ${limit:.2f} is reached (${total:.2f} so far). "
-                       f"Send /limit 10 to allow up to $10 today.")
+                       f"Send /limit {limit + 10:.0f} to allow up to ${limit + 10:.0f} today.")
             return
         srv = self.ensure_server(job)
         if srv is None or job.gen != self.gen:
@@ -1201,18 +1275,23 @@ class Studio:
                 self.reply(f"😕 No {kind} GPU is free{where} right now. Nothing started; try again in a few minutes.")
             return None
         srv = self.Server(self.rp, kind, spec, cap)
+        srv.prefetch_extra = job.mode == "reference"
         with self.lock:
             self.servers[kind] = srv
-        after = (f"Then the reference-video model downloads, {spec['extra_wait']}, and your clip comes right after."
+        after = ("The reference-video model downloads with it, and your clip comes soon after."
                  if job.mode == "reference" else f"Your {spec['noun']} comes right after.")
-        note = self.reply(f"⏳ Starting the {kind} GPU, {spec['first_wait']} the first time. {after}")
+        wait = spec.get("first_wait_reference") if job.mode == "reference" else None
+        note = self.reply(f"⏳ Starting the {kind} GPU, {wait or spec['first_wait']} the first time. {after}")
+        srv.notify = lambda said: self.edit(note, f"⏳ {said}, so I deleted it. Trying another {kind} GPU now.")
         t0 = time.time()
         try:
             srv.start()
         except SystemExit as e:
             self.retire(kind, srv)
             if job.gen == self.gen:
-                self.edit(note, "❌ " + str(e.code).replace("claude-alt: ", "", 1))
+                self.edit(note, (f"❌ No {kind} GPU would start this time. " + " ".join(f"{s}." for s in srv.stuck)
+                                 + " Everything I started is deleted; nothing is running. Send it again to try fresh GPUs.")
+                          if srv.stuck else "❌ " + str(e.code).replace("claude-alt: ", "", 1))
             return None
         except Cancelled:
             self.retire(kind, srv)
@@ -1455,7 +1534,7 @@ class Studio:
             if now - self.last_used.get(kind, srv.started or now) >= self.idle_sec:
                 minutes = (time.time() - (srv.first_started or time.time())) / 60
                 self.retire(kind, srv)
-                self.reply(f"💤 The {kind} GPU is off after {IDLE_MIN:g} idle minutes. It ran {minutes:.0f} min, "
+                self.reply(f"💤 The {kind} GPU is off after {self.idle_sec / 60:g} idle minutes. It ran {minutes:.0f} min, "
                            f"about ${srv.spent:.2f}. Today: ${self.today()[0]:.2f} of ${self.today()[1]:.0f}.")
         total, limit = self.today()
         if total >= limit and not busy:
@@ -1465,7 +1544,7 @@ class Studio:
                 self.retire(kind)
             if on:
                 self.reply(f"⚠️ Today's limit of ${limit:.2f} is reached, so the GPU is off. "
-                           "Send /limit 10 to allow up to $10 today.")
+                           f"Send /limit {limit + 10:.0f} to allow up to ${limit + 10:.0f} today.")
 
     def status(self):
         total, limit = self.today()
@@ -1577,7 +1656,7 @@ class Studio:
                 {"command": "image", "description": "make a picture (or just type)"},
                 {"command": "status", "description": "what's running, today's spend"},
                 {"command": "stop", "description": "turn the GPU off now"},
-                {"command": "limit", "description": "raise today's limit, e.g. /limit 10"},
+                {"command": "limit", "description": "raise today's limit, e.g. /limit 20"},
                 {"command": "help", "description": "examples and tips"}])
         except (TelegramError, urllib.error.URLError, OSError, TimeoutError, ValueError):
             pass
