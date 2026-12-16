@@ -7,7 +7,7 @@ and photos are edited, combined, turned into a clip or put into a new scene. Not
 nothing is billed until a message arrives. The GPU is deleted after 10 idle minutes, on /stop,
 when this window closes, and by Runpod's stop timer within 20 minutes if the laptop dies.
 
-Models, licences and the reasons for every choice: hq/CLAUDE_ALT_PLAN.md, steps 6 to 6d.
+Models, licences and the reasons for every choice: hq/CLAUDE_ALT_PLAN.md, steps 6 to 6e.
 claude-alt.py loads this file and passes itself in; its Server, Runpod and helpers are reused
 unchanged. Standard library only. Tests: bin/test-claude-alt.py (fake Telegram, ComfyUI, Runpod).
 """
@@ -77,11 +77,12 @@ VID_UNET = "s3.safetensors"
 VID_CLIP = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
 VID_VAE = "minimax_h3_video_vae_int8_convrot.safetensors"
 VID_AUDIO_VAE = "minimax_h3_audio_vae_fp32.safetensors"
-# The official H3 templates' Turbo LoRA: clips over 10 seconds (step 6d). It fits every layer of
-# Sulphur 3, a pruned build; lightx2v's newer v1.2 does not (51 of its 259 layers are skipped).
+# The official H3 templates' Turbo LoRA: clips of 10 seconds or more (steps 6d, 6e). It fits every
+# layer of Sulphur 3, a pruned build; lightx2v's newer v1.2 does not (51 of its 259 layers are skipped).
 VID_TURBO = "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors"
 VID_REF_UNET = "s3_ref2va.safetensors"          # Sulphur 3's own reference-video model
-VID_REF_TURBO = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"   # the R2V template's speed LoRA (tests)
+# The official R2V template's speed LoRA, for reference videos of 10 seconds or more (step 6e).
+VID_REF_TURBO = "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
 
 KINDS = {
     "image": {
@@ -823,13 +824,15 @@ MODES = ("image", "edit", "video", "from_photo", "between", "reference")
 # its first one loading its own model). An A100 took 2.1x as long. The first clip on a new GPU
 # also loads the model (2 minutes on the H100, 3.5 on the A100).
 MINUTES = {"video": 3.5, "from_photo": 3.5, "between": 3.5, "reference": 7}
-# The fast mode's share of a full clip's time, fitted (step 6d) so a 15-second clip on the H100
-# comes to about 8.6 minutes: 6c measured 46 s of a clip outside the sampling steps and 8.2 s a
-# step, and a step of 15 seconds is 5.7 times the work of one of 5.
-FAST_SHARE = 0.43
-# Clips longer than this go fast (The owner's choice, 16 Dec: "turbo is fine i guess, i need speed"),
-# except reference video: ComfyUI's H3 guide says turbo there loses faces ("pose/face drift").
-FAST_OVER = 10
+# The fast mode's share of a full clip's time. 8 steps (step 6d): fitted so a 15-second clip on the
+# H100 comes to about 8.6 minutes (6c measured 46 s of a clip outside the sampling steps and 8.2 s
+# a step, and a step of 15 seconds is 5.7 times the work of one of 5). Reference video, 4 steps
+# (step 6e): an estimate, about 6 minutes for 15 seconds from 6c's 9-photo clip; 0.2 says 8, since
+# its MINUTES includes its model's first load.
+FAST_SHARE = {"video": 0.43, "from_photo": 0.43, "between": 0.43, "reference": 0.2}
+# Clips this long or longer go fast, reference video too (The owner's choices, 16 Dec: "turbo is fine i
+# guess, i need speed", "use turbo there too i want speed", and yes to 10-second clips).
+FAST_FROM = 10
 
 
 def clip_minutes(mode, seconds, gpu, first, fast=False):
@@ -838,7 +841,7 @@ def clip_minutes(mode, seconds, gpu, first, fast=False):
     minutes in step 6c, and this says 20 at full quality, 9 in the fast mode."""
     r = frames_for(seconds) / frames_for(5)
     h100 = "H100" in (gpu or "")
-    m = (MINUTES[mode] * (FAST_SHARE if fast else 1) * (r * r + r) / 2 * (1 if h100 else 2.1)
+    m = (MINUTES[mode] * (FAST_SHARE[mode] if fast else 1) * (r * r + r) / 2 * (1 if h100 else 2.1)
          + ((2 if h100 else 3.5) if first else 0))
     return max(1, round(m))
 
@@ -847,7 +850,7 @@ class Job:
     def __init__(self, mode, prompt, photos=(), shape=None, seconds=5, gen=0, fast=False):
         self.mode, self.prompt, self.photos, self.seconds, self.gen = mode, prompt, list(photos), seconds, gen
         self.kind = "image" if mode in ("image", "edit") else "video"
-        self.fast = fast         # the makers' speed LoRAs: clips over FAST_OVER seconds; pictures never
+        self.fast = fast         # the makers' speed LoRAs: clips of FAST_FROM seconds or more; pictures never
         self.shape = shape       # None: the photo decides
         self.width, self.height = SIZES[self.kind][shape] if shape else (None, None)
         self.max_price = None    # set when the owner said yes to a dearer card
@@ -865,8 +868,8 @@ HELP = ("🎨 STUDIO\n\n"
         "Just say what you want.\n"
         "• \"a lighthouse in a storm\" makes a picture.\n"
         "• Say video, clip or animate for a video with sound: \"a 10 second vertical video of a sailboat at sunset\".\n"
-        "• Shape: vertical, horizontal or square. Length: 5 to 15 seconds. Over 10 seconds uses the fast "
-        "mode (about twice as quick), except a new scene from your photos.\n\n"
+        "• Shape: vertical, horizontal or square. Length: 5 to 15 seconds. 10 seconds or longer uses the "
+        "fast mode, about twice as quick.\n\n"
         "With photos:\n"
         "• One photo and a change: \"make it night, add rain\".\n"
         "• Up to 4 photos for one picture: \"put the man from photo 1 in the room from photo 2\".\n"
@@ -1070,11 +1073,11 @@ class Studio:
             "reference": f"🎬 Got it: a {s} {SHAPE_WORDS.get(shape)} video with sound, with the people and things in "
                          f"your {n} photos.",
         }[mode]
-        fast = kind == "video" and seconds > FAST_OVER and mode != "reference"
+        fast = kind == "video" and seconds >= FAST_FROM
         if kind == "video" and capped:
             said += " 15 seconds is the longest it makes."
         if fast:
-            said += f" Fast mode, since it's over {FAST_OVER} seconds."
+            said += f" Fast mode, since it's {FAST_FROM} seconds or longer."
         if ignored:
             said += " It keeps your photo's shape."
         return Job(mode, prompt, photos, shape, seconds, fast=fast), said

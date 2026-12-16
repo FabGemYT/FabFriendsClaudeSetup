@@ -1089,12 +1089,14 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     (61 GB a start), a full-quality 5-second clip takes 3.5 min on an H100 and 7.5 on an A100 once
     the model is loaded (the first job on a GPU loads it: 2.1 and 3.5 min); a reference video
     from 9 photos 6.7 min on the H100; a 15-second clip over 14.6 min. ComfyUI's INT8 attention
-    (12% faster but softer) is not used. Clips over 10 seconds (The owner's choice, step 6d) use the fast
-    mode: the official templates' Turbo LoRA (`fl2v_turbo_8step_v1.0`) at their 8 steps, about 9
-    minutes for 15 seconds on the H100 (fitted, not yet timed); reference video stays at 20 steps
-    at every length (ComfyUI's guide: turbo loses faces there). Sulphur 3 is a pruned build: a
-    LoRA made on the full H3 (lightx2v's Turbo v1.2, the one step 6c timed) loses its AdaLN layers
-    on it, so check a LoRA's tensor shapes against `s3.safetensors` before using one.
+    (12% faster but softer) is not used. Clips of 10 seconds or more (The owner's choices, steps 6d and
+    6e) use the fast mode: the official templates' Turbo LoRA (`fl2v_turbo_8step_v1.0`) at their 8
+    steps, about 4 minutes for 10 seconds and 9 for 15 on the H100; reference video the R2V
+    template's own (`ref2v_turbo_4step_v0.1`) at its 4 steps, about 4 and 8 (all fitted, not yet
+    timed; ComfyUI's guide warns faces and poses can drift from the photos there, the owner's trade).
+    5 to 9 seconds stay at 20 steps. Sulphur 3 is a pruned build: a LoRA made on the full H3
+    (lightx2v's Turbo v1.2, the one step 6c timed) loses its AdaLN layers on it, so check a LoRA's
+    tensor shapes against `s3.safetensors` (or `s3_ref2va`) before using one.
 
   **The OpenRouter lane (`claude-or`) was DROPPED on 2026-08-05, deliberately. Do not rebuild it
   without re-reading this paragraph and hq log Session 21.** It worked for plain completions but

@@ -1427,7 +1427,7 @@ def test_studio_photo_graphs_follow_the_makers_workflows():
           and r["7"]["inputs"]["sampler_name"] == "res_multistep" and refs_ok(r), "Sulphur's reference model, 20 steps, no speed LoRA")
     rf = ST.video_graph("x", 1344, 768, 124, 3, fast=True, refs=["a.jpg", "b.jpg"])
     check(rf["11"]["inputs"]["lora_name"] == ST.VID_REF_TURBO and rf["8"]["inputs"]["steps"] == 4 and refs_ok(rf),
-          "tests only: the template's own 4-step speed LoRA")
+          "fast reference video: the R2V template's own 4-step speed LoRA")
     names = {d.split("/", 1)[1] for d, _, _ in ST.KINDS["image"]["files"] + ST.KINDS["video"]["files"] + ST.KINDS["video"]["extra"]}
     used = {v_ for g in (e, v, b, r, rf) for n_ in g.values() for v_ in n_["inputs"].values() if str(v_).endswith(".safetensors")}
     check(used <= names, f"every model file a graph loads is downloaded: {used - names}")
@@ -1522,12 +1522,13 @@ def test_studio_photo_videos_and_reference_video():
     FAKE.gpus = [GPU_A100_DC]
     st = new_studio()
     st.handle(The owner's("make it a 10 second vertical video, she turns and smiles", photo="woman"))
-    check(texts().endswith("a 10-second video with sound, starting from your photo. It keeps your photo's shape."),
-          f"said back: {texts()}")
+    check(texts().endswith("a 10-second video with sound, starting from your photo. Fast mode, since it's 10 seconds or "
+                           "longer. It keeps your photo's shape."), f"said back: {texts()}")
     st.work_once(0.5)
     g = FAKE.comfy_prompts[-1]
     check(g["5"]["class_type"] == "MiniMaxH3ImageToVideo" and g["5"]["inputs"]["first_frame"] == ["20", 0]
-          and g["5"]["inputs"]["length"] == 243 and g["20"]["inputs"]["image"] == FAKE.comfy_uploads[-1][0], "photo to video, 10 s")
+          and g["5"]["inputs"]["length"] == 243 and g["20"]["inputs"]["image"] == FAKE.comfy_uploads[-1][0]
+          and g["11"]["inputs"]["lora_name"] == ST.VID_TURBO and g["8"]["inputs"]["steps"] == 8, "photo to video, 10 s, fast")
     vid = sent("sendVideo")[-1]
     check((vid["width"], vid["height"], vid["duration"]) == ("1280", "736", "10") and "1280×736" in vid["caption"],
           f"the clip's own size: {vid}")
@@ -1574,23 +1575,29 @@ def test_studio_photo_videos_and_reference_video():
 def test_studio_long_clips_go_fast():
     plan = new_studio().plan
     for text, photos, fast in (("a 15 second video of waves", [], True), ("an 11 second clip of rain", [], True),
-                               ("a 1 minute video of waves", [], True), ("a 10 second video of waves", [], False),
-                               ("a video of waves", [], False), ("a 15 second picture of waves", [], False),
+                               ("a 1 minute video of waves", [], True), ("a 10 second video of waves", [], True),
+                               ("a 9 second video of waves", [], False), ("a video of waves", [], False),
+                               ("a 15 second picture of waves", [], False),
                                ("make it a 12 second video, she waves", ["p1"], True),
                                ("a 15 second video that goes from the first photo to the second", ["a", "b"], True),
-                               ("a 15 second video of us dancing on a beach", ["a", "b", "c"], False)):
+                               ("a 15 second video of us dancing on a beach", ["a", "b", "c"], True),
+                               ("a 10 second video of me in this outfit", ["a", "b"], True),
+                               ("a video of me in this outfit", ["a", "b"], False)):
         job, said = plan(text, photos)
-        check(job.fast == fast and ("Fast mode, since it's over 10 seconds." in said) == fast,
+        check(job.fast == fast and ("Fast mode, since it's 10 seconds or longer." in said) == fast,
               f"{text!r} with {len(photos)} photos: fast={job.fast} ({job.mode}), {said!r}")
     cm = ST.clip_minutes
-    check([cm("video", s, "H100 SXM", False, True) for s in (11, 12, 13, 14, 15)] == [5, 6, 7, 8, 9]
+    check([cm("video", s, "H100 SXM", False, True) for s in (10, 11, 12, 13, 14, 15)] == [4, 5, 6, 7, 8, 9]
           and cm("between", 15, "H100 SXM", True, True) == 11 and cm("from_photo", 15, "A100 80GB PCIe", False, True) == 18
-          and cm("video", 15, "H100 SXM", False) == 20,
-          "fast: about 9 minutes for 15 seconds on the H100 (11 with the model's first load), the A100 2.1x; full stays 20")
+          and cm("video", 15, "H100 SXM", False) == 20 and cm("video", 9, "H100 SXM", False) == 9,
+          "fast: about 4 minutes for 10 seconds, 9 for 15 on the H100 (11 with the model's first load), the A100 2.1x")
+    check([cm("reference", s, "H100 SXM", False, True) for s in (10, 15)] == [4, 8] and cm("reference", 15, "H100 SXM", False) == 40,
+          "reference video, fast: about 4 and 8 minutes (40 at full quality)")
     FAKE.gpus = [GPU_H100_IN]
     st = new_studio()
     st.handle(The owner's("a 15 second video of a fisherman rowing out at sunrise, gulls calling"))
-    check(texts().endswith("a 15-second horizontal video with sound. Fast mode, since it's over 10 seconds."), f"said back: {texts()}")
+    check(texts().endswith("a 15-second horizontal video with sound. Fast mode, since it's 10 seconds or longer."),
+          f"said back: {texts()}")
     st.work_once(0.5)
     g = FAKE.comfy_prompts[-1]
     check(g["5"]["inputs"]["length"] == 362 and g["1"]["inputs"]["unet_name"] == ST.VID_UNET
@@ -1605,12 +1612,26 @@ def test_studio_long_clips_go_fast():
     check(job_log["fast"] is True and job_log["ok"] is True and job_log["clip"] == 15 and "seconds" in job_log,
           f"the log keeps fast, the clip's length and the time it took: {job_log}")
     FAKE.tg_calls.clear()
-    st.handle(The owner's("a 10 second video of the same harbour at noon"))
+    st.handle(The owner's("a 12 second video of me from photo 1 dancing in the outfit from photo 2", photo="me", group="g8"))
+    st.handle(The owner's(None, photo="outfit", group="g8"))
+    st.flush_albums(now=time.time() + 5)
+    check("a 12-second horizontal video with sound, with the people and things in your 2 photos. Fast mode, since it's 10 "
+          "seconds or longer." in texts(), f"reference video, said back: {texts()}")
     st.work_once(0.5)
     g = FAKE.comfy_prompts[-1]
-    check("11" not in g and g["8"]["inputs"]["steps"] == 20 and g["5"]["inputs"]["length"] == 243
-          and "Fast mode" not in texts() and "about 10 minutes" in texts() and "· fast" not in sent("sendVideo")[-1]["caption"],
-          f"10 seconds stays at full quality; the model is loaded by now: {texts()}")
+    check(g["5"]["class_type"] == "MiniMaxH3ReferenceToVideo" and g["1"]["inputs"]["unet_name"] == ST.VID_REF_UNET
+          and g["11"]["inputs"]["lora_name"] == ST.VID_REF_TURBO and g["8"]["inputs"]["steps"] == 4
+          and g["8"]["inputs"]["model"] == g["9"]["inputs"]["model"] == ["11", 0] and g["5"]["inputs"]["length"] == 294
+          and refs_ok(g), "12 seconds of reference video: the reference model with the R2V template's speed LoRA at 4 steps")
+    check("Reference-video model ready" in texts() and "Making it now, about 6 minutes" in texts()
+          and "· fast ·" in sent("sendVideo")[-1]["caption"], f"its model is fetched first; its time; the caption: {texts()}")
+    FAKE.tg_calls.clear()
+    st.handle(The owner's("a 9 second video of the same harbour at noon"))
+    st.work_once(0.5)
+    g = FAKE.comfy_prompts[-1]
+    check("11" not in g and g["8"]["inputs"]["steps"] == 20 and g["5"]["inputs"]["length"] == 226
+          and "Fast mode" not in texts() and "about 9 minutes" in texts() and "· fast" not in sent("sendVideo")[-1]["caption"],
+          f"9 seconds stays at full quality; the model is loaded by now: {texts()}")
     st.stop(final=True)
     check(FAKE.pods == {}, "every GPU deleted")
 
