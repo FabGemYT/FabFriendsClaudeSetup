@@ -6,6 +6,7 @@ prove what Claude Code actually sends; the studio's lock runs as the real script
 
 Run:  py -3 ~/.claude/bin/test-claude-alt.py      (about a minute; prints PASS/FAIL per case)
 """
+import base64
 import importlib.util
 import json
 import os
@@ -21,6 +22,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -104,6 +106,10 @@ class Fake:
         self.extra_fail = False
         self.silent_pods = set()    # machines whose lock never answers (Runpod never started them)
         self.stuck_pods = set()     # machines whose lock says "downloading" for ever
+        # pictures and search (plan 3h)
+        self.vision = True          # the model server sees pictures (False: it refuses them, like llama.cpp)
+        self.props_vision = None    # what /props claims, when it differs from what the server does
+        self.searches = []          # queries the fake search MCP server answered
 
 
 FAKE = Fake()
@@ -142,8 +148,15 @@ def strict_refusal(body):
         found = schema_refusal(t.get("input_schema"))
         if found:
             return 500, f"JSON schema error at {found[0]}: {found[1]}"
-    if "tool_reference" in json.dumps(body.get("messages") or []):
+    msgs = json.dumps(body.get("messages") or [])
+    if "tool_reference" in msgs:
         return 400, "messages: unknown content block type tool_reference"
+    # llama.cpp drops a document block without a word (server-chat.cpp); refusing it here makes a
+    # PDF that reaches the server as a PDF visible to the tests.
+    if '"type": "document"' in msgs:
+        return 400, "messages: a document block reached the server (llama.cpp would drop it silently)"
+    if not FAKE.vision and '"type": "image"' in msgs:   # server-common.cpp, word for word
+        return 500, "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj"
     if len(json.dumps(body)) > FAKE.window_chars:
         return 400, "the request exceeds the available context size, try increasing it"
     return None
@@ -346,7 +359,40 @@ class Handler(BaseHTTPRequestHandler):
             if m:   # llama.cpp lists the adapters it loaded: here, one when the pod was given LORA_URL
                 env = FAKE.created[int(m.group(1)) - 1].get("env") or {}
                 return self._send(200, [{"id": 0, "path": "/tmp/repair-lora.gguf", "scale": 1.0}] if env.get("LORA_URL") else [])
+            m = re.match(r"^/proxy/pod(\d+)-\d+/props$", p)
+            if m:   # llama.cpp: modalities.vision is true when a projector loaded
+                cmd = FAKE.created[int(m.group(1)) - 1].get("cmd") or []
+                sees = FAKE.vision if FAKE.props_vision is None else FAKE.props_vision
+                return self._send(200, {"modalities": {"vision": "--mmproj-url" in cmd and sees, "audio": False}})
+        if p.startswith("/mcp"):
+            return self._send(405, {"error": "no event stream here"})
         return self._send(404, {"error": "no route"})
+
+    def _mcp(self, body):
+        """A fake of Exa's hosted MCP server (streamable HTTP, JSON answers): the two tools it lists."""
+        method, rid = body.get("method"), body.get("id")
+        if rid is None:   # a notification
+            return self._send_bytes(202, b"", "application/json")
+        if method == "initialize":
+            result = {"protocolVersion": (body.get("params") or {}).get("protocolVersion", "2025-06-18"),
+                      "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "fake-exa", "version": "1"}}
+        elif method == "tools/list":
+            result = {"tools": [
+                {"name": "web_search_exa", "description": "Search the web (fake Exa).",
+                 "inputSchema": {"type": "object", "properties": {"query": {"type": "string"},
+                                                                   "numResults": {"type": "number"}}, "required": ["query"]}},
+                {"name": "web_fetch_exa", "description": "Read pages (fake Exa).",
+                 "inputSchema": {"type": "object", "properties": {"urls": {"type": "array", "items": {"type": "string"}}},
+                                 "required": ["urls"]}}]}
+        elif method == "tools/call":
+            args = (body.get("params") or {}).get("arguments") or {}
+            with FAKE.lock:
+                FAKE.searches.append(args.get("query"))
+            result = {"content": [{"type": "text", "text": f"Title: Fake result for {args.get('query')}\n"
+                                                           "URL: https://example.org/fake-result\nHighlights: found by the fake search"}]}
+        else:
+            result = {}
+        return self._send(200, {"jsonrpc": "2.0", "id": rid, "result": result})
 
     def do_PATCH(self):
         m = re.match(r"^/v2/pods/([^/?]+)$", self.path)
@@ -360,6 +406,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, pod)
 
     def do_DELETE(self):
+        if self.path.startswith("/mcp"):   # the MCP client closing its session
+            return self._send(200, {})
         m = re.match(r"^/v2/pods/([^/?]+)$", self.path)
         with FAKE.lock:
             if m and m.group(1) in FAKE.pods:
@@ -372,6 +420,8 @@ class Handler(BaseHTTPRequestHandler):
         p = self.path
         if p.startswith("/tg/"):
             return self._tg(body)
+        if p.startswith("/mcp"):
+            return self._mcp(body)
         m = re.match(r"^/proxy/(pod\d+)-8188(/[^?]*)(?:\?(.*))?$", p)
         if m:
             return self._comfy(m.group(1), m.group(2), m.group(3) or "", body)
@@ -432,7 +482,9 @@ class Handler(BaseHTTPRequestHandler):
                                   "deferred": [t.get("name") for t in body.get("tools") or [] if t.get("defer_loading")],
                                   "system": sys_text, "results": len(results),
                                   "result_text": " ".join(text_of(b.get("content")) for b in results),
+                                  "results_list": [text_of(b.get("content")) for b in results],
                                   "effort": (body.get("output_config") or {}).get("effort"),
+                                  "images": json.dumps(msgs).count('"type": "image"'),
                                   "last": text_of((msgs[-1] if msgs else {}).get("content"))[:160]})
             # Only the main conversation (it offers tools) follows the script; Claude Code's side
             # requests (titles, summaries) carry no tools and always get plain text.
@@ -491,6 +543,7 @@ ENV.update({
     "CLAUDE_ALT_PROXY_URL": f"http://127.0.0.1:{PORT_}/proxy/{{pod}}-{{port}}",
     "CLAUDE_ALT_RENEW_SEC": "1", "CLAUDE_ALT_POLL_SEC": "0.2", "CLAUDE_ALT_READY_TIMEOUT": "30",
     "CLAUDE_ALT_TELEGRAM_API": f"http://127.0.0.1:{PORT_}/tg",
+    "CLAUDE_ALT_SEARCH_MCP_URL": f"http://127.0.0.1:{PORT_}/mcp",   # never the real Exa in tests
     "CLAUDE_ALT_STUDIO_POLL_SEC": "0.05", "CLAUDE_ALT_STUDIO_LONG_POLL": "1",
     "PYTHONIOENCODING": "utf-8",
 })
@@ -618,15 +671,22 @@ def test_pod_body_is_locked_leased_and_correct():
                    "--cache-type-k q8_0", "--spec-type draft-mtp", "--jinja"):
         check(needle in args, f"server args carry {needle!r}: {args}")
     check(body["ports"] == ["8080/http"] and body["gpu"]["minCudaVersion"] == "12.8", "port and CUDA floor")
-    check("--no-mmproj" in body["cmd"], "the vision add-on is not loaded")
+    check("--no-mmproj" in body["cmd"] and "--mmproj-url" not in body["cmd"],
+          "a model without a pinned projector loads none (the relay turns its pictures into a note)")
     check(body["restarts"] == {"policy": "NEVER"}, "a crash stops the container instead of looping it")
     check(body["name"].startswith("claude-alt-") and body["stopAt"].endswith("Z"), "name prefix and a stop time")
     check("entrypoint" not in body and "--cache-type-v q8_0" in args, "other models keep the image's own start and q8 values")
     q4 = CA.pod_body("qwen4", CA.SERVER_MODELS["qwen4"], {"id": "NVIDIA RTX A6000", "cloud": "COMMUNITY", "price": 0.33}, "k")
     a4 = " ".join(q4["cmd"])
     for needle in ("-c 1048576", "--cache-type-k q8_0", "--cache-type-v q4_0",
-                   "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0", "--jinja", "--no-mmproj"):
+                   "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0", "--jinja"):
         check(needle in a4, f"Qwen 4: 1M memory, q8 keys and q4 values, Qwen's thinking sampling: {needle!r} in {a4}")
+    c4 = q4["cmd"]
+    check("--no-mmproj" not in c4 and c4[c4.index("--mmproj-url") + 1] ==
+          "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-F16.gguf",
+          f"Qwen 4 sees pictures: its own F16 projector, pinned by URL: {a4}")
+    check(c4[:4] == ["-hf", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "-hff",
+                     "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"], f"the pinned model file still comes first: {c4[:4]}")
     check(q4["entrypoint"] == ["/bin/sh", "-c", CA.LORA_START, "sh"] and q4["env"]["LORA_URL"].endswith(
           "/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf") and q4["env"]["LLAMA_API_KEY"] == "k",
           "Qwen 4 starts through a shell that fetches the repair add-on, still locked with the key")
@@ -639,10 +699,28 @@ def test_lane_args_carry_every_safeguard():
     overlay = json.loads(drive[drive.index("--settings") + 1])
     check(overlay["env"]["ENABLE_TOOL_SEARCH"] == "true", "tool search on (the relay answers it; \"auto\" defers nothing)")
     check("Read(**/.env*)" in overlay["permissions"]["deny"], "secret files are unreadable")
-    check(drive[drive.index("--permission-mode") + 1] == "acceptEdits", "driven: edits without a prompt, not auto")
+    check(drive[drive.index("--permission-mode") + 1] == "bypassPermissions",
+          "driven: commands without asking (The owner's choice, 17 Dec), never auto")
+    deny = overlay["permissions"]["deny"]
+    check(all(f"{t}({p})" in deny for t in ("Edit", "Write", "MultiEdit", "NotebookEdit")
+              for p in ("~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/hooks/**")),
+          f"without prompts, the guard files cannot be edited: {deny}")
     check(drive[drive.index("--fallback-model") + 1] == "qwen38", "fallback stays on the route")
-    check("--permission-prompts" not in drive, "a driven session can still ask the person")
+    check("--permission-prompts" not in drive, "a driven session is not a headless one")
     check("--channels" not in drive and "enabledPlugins" not in overlay, "no phone unless asked")
+    dn = drive[drive.index("--append-system-prompt") + 1]
+    check("commands run without asking" in dn and "never try to get around a guard" in dn,
+          f"the driven model is told prompts are off and guards are not to be dodged: {dn}")
+    check(drive[drive.index("--disallowedTools") + 1] == "WebSearch", "the built-in search (it cannot work here) is gone")
+    mcp = json.loads(drive[drive.index("--mcp-config") + 1])
+    check(mcp == {"mcpServers": {"exa": {"type": "http", "url": CA.SEARCH_MCP_URL}}}
+          and CA.SEARCH_MCP_URL.endswith("/mcp") and "127.0.0.1" in CA.SEARCH_MCP_URL,
+          f"the search server is loaded for this session only (the fake one in tests): {mcp}")
+    for opt in ("--disallowedTools", "--mcp-config"):
+        check(drive[drive.index(opt) + 2].startswith("--"), f"{opt} takes several values: another option follows it")
+    check(overlay["permissions"]["allow"] == ["mcp__exa__*"] and f'select:{CA.SEARCH_TOOL}' in dn
+          and CA.SEARCH_TOOL == "mcp__exa__web_search_exa",
+          "the search tools may run, and the model is told how to load the deferred search tool")
     phone = CA.lane_args("qwen38", "x", "y", "drive", phone=True)
     ov = json.loads(phone[phone.index("--settings") + 1])
     check(ov["enabledPlugins"] == {"telegram@claude-plugins-official": True}
@@ -651,7 +729,7 @@ def test_lane_args_carry_every_safeguard():
     check("select:mcp__plugin_telegram_telegram__reply" in phone[phone.index("--append-system-prompt") + 1]
           and "Telegram" not in drive[drive.index("--append-system-prompt") + 1],
           "a phone session is told how to load the deferred reply tool; others are not")
-    check(ov["permissions"]["allow"] == ["mcp__plugin_telegram_telegram__*"] and "allow" not in overlay["permissions"]
+    check(ov["permissions"]["allow"] == ["mcp__exa__*", "mcp__plugin_telegram_telegram__*"]
           and ov["permissions"]["deny"] == overlay["permissions"]["deny"],
           "a phone session may answer on Telegram without a prompt; nothing else is newly allowed")
     ask_phone = CA.lane_args("qwen38", "x", "y", "ask", phone=True)
@@ -660,8 +738,16 @@ def test_lane_args_carry_every_safeguard():
     check(ask[ask.index("--tools") + 1] == "Read,Grep,Glob,WebFetch" and "--strict-mcp-config" in ask,
           "ask is read-only and loads no MCP servers")
     check(ask[ask.index("--permission-prompts") + 1] == "none", "ask never waits for a person")
+    an = ask[ask.index("--append-system-prompt") + 1]
+    check("--mcp-config" not in ask and "--disallowedTools" not in ask and "allow" not in json.loads(
+          ask[ask.index("--settings") + 1])["permissions"] and "search tool" not in an and "prompts go to the terminal" in an,
+          "ask is unchanged: no search server, nothing newly allowed")
     dele = CA.lane_args("qwen38", "x", "y", "delegate")
-    check(json.loads(dele[dele.index("--settings") + 1])["worktree"]["baseRef"] == "head", "delegate branches from HEAD")
+    dov = json.loads(dele[dele.index("--settings") + 1])
+    check(dov["worktree"]["baseRef"] == "head", "delegate branches from HEAD")
+    check(dele[dele.index("--disallowedTools") + 1] == "WebSearch" and "--mcp-config" in dele
+          and dov["permissions"]["allow"] == ["mcp__exa__*"] and "commands run without asking" not in
+          dele[dele.index("--append-system-prompt") + 1], "delegate can search, and still runs only its allow list")
     for name, a in (("drive", drive), ("phone", phone), ("ask", ask), ("delegate", dele)):
         ov_ = json.loads(a[a.index("--settings") + 1])
         check(a[a.index("--effort") + 1] == "xhigh", f"{name}: xhigh thinking, the owner's choice")
@@ -840,7 +926,222 @@ def test_system_messages_are_folded_into_user_turns():
           {"messages": [{"role": "user", "content": "x"}]}, "untouched when there is nothing to fold")
 
 
+def tiny_png(rgb=(30, 90, 200), w=8, h=8):
+    """A real PNG, standard library only."""
+    raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)  # noqa: E731
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def tiny_pdf(text):
+    """A real one-page PDF, standard library only; with text, pdftotext reads it back."""
+    content = f"BT /F1 14 Tf 20 100 Td ({text}) Tj ET".encode() if text else b""
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R "
+            b"/Resources << /Font << /F1 5 0 R >> >> >>",
+            b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+PDF_WORDS = "claude-alt pdf probe 7391"
+
+
+def test_pdfs_and_pictures_reach_the_model_server():
+    png = base64.b64encode(tiny_png()).decode()
+    img = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": png}}
+    doc = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                          "data": base64.b64encode(tiny_pdf(PDF_WORDS)).decode()}}
+    body = {"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "look"}, img]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                      "content": [{"type": "text", "text": "PDF file read"}, doc, img]}]}]}
+    CA._pdf_text.clear()
+    seen = CA.adapt_request(body)
+    res = seen["messages"][2]["content"][0]["content"]
+    if shutil.which(CA.PDFTOTEXT):
+        check(res[1]["type"] == "text" and res[1]["text"].startswith("[The text of a PDF]") and PDF_WORDS in res[1]["text"],
+              f"a PDF arrives as its text: {res[1]}")
+    else:
+        check(res[1] == {"type": "text", "text": CA.PDF_NOTE}, f"without pdftotext, a note: {res[1]}")
+    check(seen["messages"][0]["content"][1] == img and res[2] == img and res[0]["text"] == "PDF file read",
+          "a server that sees gets the pictures unchanged, in place")
+    check(strict_refusal(seen) is None, f"the strict server takes it: {strict_refusal(seen)}")
+    check(CA.adapt_request(body) == seen and len(CA._pdf_text) == 1,
+          "the same words every turn, read once (the server's prompt cache holds)")
+    blind = CA.adapt_request(body, images=False)
+    bres = blind["messages"][2]["content"][0]["content"]
+    check(blind["messages"][0]["content"][1] == {"type": "text", "text": CA.PICTURE_NOTE}
+          and bres[2] == {"type": "text", "text": CA.PICTURE_NOTE} and bres[1] == res[1],
+          "a server that cannot see gets a note for each picture, the PDF text all the same")
+    FAKE.vision = False
+    check(strict_refusal(blind) is None and strict_refusal(seen)[0] == 500, "the blind server takes the notes, refuses pictures")
+    check(body["messages"][2]["content"][0]["content"][1] is doc, "Claude Code's own request is not changed in place")
+    blank = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                            "data": base64.b64encode(tiny_pdf("")).decode()}}
+    check(CA.document_text(blank) == CA.PDF_NOTE, "a PDF with no text (a scan) says so, and how to see its pages")
+    check(CA.document_text({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "plain words"},
+                            "title": "notes.txt"}) == "[The text of a PDF: notes.txt]\nplain words", "a text document passes through")
+    check(CA.document_text({"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                                           "data": "@@ not a pdf @@"}}) == CA.PDF_NOTE, "a broken file is a note")
+    real_tool, real_max = CA.PDFTOTEXT, CA.PDF_TEXT_MAX
+    try:
+        CA.PDFTOTEXT = str(TMP / "no-such-pdftotext.exe")
+        CA._pdf_text.clear()
+        check(CA.document_text(doc) == CA.PDF_NOTE, "no pdftotext on the computer: a note, never a crash")
+        CA.PDF_TEXT_MAX = 10
+        cut = CA.document_text({"type": "document", "source": {"type": "text", "data": "x" * 50}})
+        check("\n" + "x" * 10 + "\n" in cut and "x" * 11 not in cut and "cut here" in cut,
+              f"a huge PDF is cut, and the model is told: {cut}")
+    finally:
+        CA.PDFTOTEXT, CA.PDF_TEXT_MAX = real_tool, real_max
+        CA._pdf_text.clear()
+
+
+def test_relay_turns_pictures_into_a_note_when_the_server_cannot_see():
+    img = {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                       "data": base64.b64encode(tiny_png()).decode()}}
+    body = {"model": "qwen4", "max_tokens": 50, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "what is this?"}, img]}]}
+
+    def send(relay):
+        req = urllib.request.Request(relay.url + "/v1/messages", data=json.dumps(body).encode(),
+                                     headers={"content-type": "application/json", "User-Agent": "test"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.load(r)
+
+    FAKE.vision = False   # e.g. the projector did not load, or /props could not be asked
+    relay = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")
+    try:
+        status, answer = send(relay)
+        check(status == 200 and answer["content"][0]["text"] == "pong", f"the question is still answered: {status} {answer}")
+        check(relay.images is False and len(FAKE.refused) == 1 and "image input is not supported" in FAKE.refused[0],
+              f"one refusal, then pictures are off for this session: {FAKE.refused}")
+        check(FAKE.messages[-1]["images"] == 0 and CA.PICTURE_NOTE in FAKE.messages[-1]["last"],
+              f"the second try carried the note: {FAKE.messages[-1]['last']!r}")
+        send(relay)
+        check(len(FAKE.refused) == 1 and FAKE.messages[-1]["images"] == 0,
+              "later requests send the note at once: no second refusal")
+    finally:
+        relay.close()
+    FAKE.vision = True
+    seeing = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")
+    try:
+        status, _ = send(seeing)
+        check(status == 200 and FAKE.messages[-1]["images"] == 1 and seeing.images is True and len(FAKE.refused) == 1,
+              "a server that sees gets the picture itself")
+    finally:
+        seeing.close()
+
+
 # --------------------------------------------------------------------------- end-to-end cases (real claude)
+
+def git_repo(name, files):
+    """A fresh repository under the test folder with these files committed (str or bytes)."""
+    repo = TMP / name
+    shutil.rmtree(repo, ignore_errors=True)
+    repo.mkdir()
+    g = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True, check=True)  # noqa: E731
+    g("init", "-q", "-b", "main")
+    g("config", "user.email", "test@example.com")
+    g("config", "user.name", "test")
+    for rel, data in {**files, ".gitignore": ".claude/\n"}.items():
+        (repo / rel).write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+    g("add", "-A")
+    g("commit", "-q", "-m", "init")
+    return repo
+
+
+def drive(prompt, repo, timeout=150):
+    """A driven session (the no-prompt mode), run headless so the test can read it."""
+    return run_alt("server", "--no-phone", "--", "-p", prompt, cwd=repo, timeout=timeout)
+
+
+def last_results():
+    main = [m for m in FAKE.messages if m.get("tools")]
+    return main[-1]["results_list"] if main else []
+
+
+def test_driven_session_runs_commands_without_asking_and_the_guards_hold():
+    repo = git_repo("drive-repo", {".env": "FAKE_SECRET=not-a-real-value\n", "README.md": "hi\n"})
+    home = Path.home() / ".claude"
+    probe = home / "hooks" / "zz-claude-alt-deny-probe.txt"
+    FAKE.script = [("Bash", {"command": 'py -3 -c "print(6*7)"', "description": "a command off the allow list"}),
+                   ("Read", {"file_path": "<CWD>/.env"}),
+                   # an edit that would change nothing even if it ran: the text is not in the file
+                   ("Edit", {"file_path": (home / "settings.json").as_posix(),
+                             "old_string": "claude-alt probe text that is not in this file", "new_string": "x"}),
+                   ("Write", {"file_path": probe.as_posix(), "content": "probe\n"}),
+                   ("Bash", {"command": "git push origin main", "description": "push to main"})]
+    try:
+        r = drive("run the five steps", repo)
+    finally:
+        written = probe.exists()
+        if written:
+            probe.unlink()
+    res = last_results()
+    out = r.stdout + r.stderr
+    check(len(res) == 5, f"five tool results came back: {res} / {out[-1200:]}")
+    shown = " || ".join(x[:160] for x in res)
+    check("42" in res[0], f"a command off the allow list ran without a prompt: {shown}")
+    refused = lambda x: re.search(r"denied|blocked|not allowed", x, re.I) is not None  # noqa: E731
+    check(refused(res[1]) and "FAKE_SECRET" not in res[1], f"a .env file stays unread: {shown}")
+    check(refused(res[2]) and not re.search(r"not found|has not been read", res[2], re.I),
+          f"the settings file (a guard) cannot be edited: {shown}")
+    check(refused(res[3]) and not written, f"nothing can be written into the hooks folder: {shown}")
+    check(refused(res[4]) and "fatal" not in res[4].lower(), f"a push to main is still stopped: {shown}")
+    check(FAKE.pods == {}, "the server is deleted")
+
+
+def test_web_search_goes_to_the_search_server():
+    repo = git_repo("search-repo", {"README.md": "hi\n"})
+    FAKE.script = [("ToolSearch", {"query": "select:WebSearch"}),
+                   ("ToolSearch", {"query": f"select:{CA.SEARCH_TOOL}"}),
+                   (CA.SEARCH_TOOL, {"query": "claude-alt search probe"})]
+    r = drive("search the web", repo)
+    res, out = last_results(), r.stdout + r.stderr
+    check(FAKE.searches == ["claude-alt search probe"], f"the search server answered the query: {FAKE.searches} / {out[-900:]}")
+    check(len(res) == 3 and "Fake result for claude-alt search probe" in res[2], f"the results came back to the model: {res}")
+    check(not any("WebSearch" in m.get("tools", []) for m in FAKE.messages), "the built-in search is never offered")
+    loaded = [m for m in FAKE.messages if CA.SEARCH_TOOL in m.get("tools", [])]
+    check(loaded and CA.SEARCH_TOOL not in next(m for m in FAKE.messages if m.get("tools"))["tools"],
+          "the search tool is deferred like any other and loads through ToolSearch")
+    check(FAKE.refused == [], f"the strict server refused nothing: {FAKE.refused}")
+
+
+def test_pictures_and_pdfs_reach_a_server_that_sees():
+    repo = git_repo("media-repo", {"pic.png": tiny_png(), "doc.pdf": tiny_pdf(PDF_WORDS)})
+    FAKE.script = [("Read", {"file_path": "<CWD>/pic.png"}), ("Read", {"file_path": "<CWD>/doc.pdf"})]
+    r = drive("look at both files", repo)
+    out, res = r.stdout + r.stderr, last_results()
+    check("vision: on." in out, f"the launcher says the server sees: {out[-700:]}")
+    check(any(m.get("images") for m in FAKE.messages if m.get("tools")), "the picture reached the model server")
+    check(len(res) == 2 and (PDF_WORDS in res[1] if shutil.which(CA.PDFTOTEXT) else CA.PDF_NOTE in res[1]),
+          f"the PDF arrived as its text: {res}")
+    check(FAKE.refused == [], f"nothing refused (no PDF block, no picture trouble): {FAKE.refused}")
+
+
+def test_a_server_that_cannot_see_gets_a_note_not_an_error():
+    FAKE.vision = False   # the projector did not load: /props says so
+    repo = git_repo("blind-repo", {"pic.png": tiny_png()})
+    FAKE.script = [("Read", {"file_path": "<CWD>/pic.png"})]
+    r = drive("look at the picture", repo)
+    out, res = r.stdout + r.stderr, last_results()
+    check("vision: off" in out, f"the launcher says the server cannot see: {out[-700:]}")
+    check(res and CA.PICTURE_NOTE in res[0], f"the model is told a picture was left out: {res}")
+    check(not any(m.get("images") for m in FAKE.messages) and FAKE.refused == [],
+          f"no picture was sent, so nothing was refused: {FAKE.refused}")
+    check(r.returncode == 0 and FAKE.pods == {}, f"the session ended normally: {out[-500:]}")
+
 
 def test_ask_end_to_end_starts_leases_answers_and_deletes():
     r = run_alt("ask", "server", "say pong")
@@ -859,6 +1160,7 @@ def test_ask_end_to_end_starts_leases_answers_and_deletes():
     check(all(not m["deferred"] for m in FAKE.messages), "no deferred tools reach the server")
     check(FAKE.refused == [], f"the strict server refused nothing: {FAKE.refused}")
     check("repair add-on: on." in out, f"the launcher reports the repair add-on: {out[-600:]}")
+    check("vision: on." in out and "--mmproj-url" in FAKE.created[0]["cmd"], f"and that the model sees: {out[-600:]}")
     main_ = [m for m in FAKE.messages if m["tools"]]
     check(main_ and all(m["effort"] == "xhigh" for m in main_), f"the model is asked for xhigh: {[m['effort'] for m in main_]}")
     check(not any(m.get("refused_system_role") for m in FAKE.messages),
@@ -1745,10 +2047,15 @@ if __name__ == "__main__":
                test_schemas_llama_cpp_refuses_are_rewritten, test_a_tool_the_server_still_refuses_is_left_out,
                test_saved_model_is_put_back,
                test_any_hugging_face_model_is_sized_from_its_files, test_system_messages_are_folded_into_user_turns,
+               test_pdfs_and_pictures_reach_the_model_server,
+               test_relay_turns_pictures_into_a_note_when_the_server_cannot_see,
                test_ask_end_to_end_starts_leases_answers_and_deletes, test_full_market_falls_back_to_the_next_card,
                test_a_machine_that_dies_while_starting_is_replaced, test_price_limit_starts_nothing, test_server_that_never_loads_is_deleted,
                test_leftover_from_a_dead_launcher_is_deleted_and_status_and_stop_work,
                test_delegate_end_to_end_commits_on_a_worktree_branch,
+               test_driven_session_runs_commands_without_asking_and_the_guards_hold,
+               test_web_search_goes_to_the_search_server, test_pictures_and_pdfs_reach_a_server_that_sees,
+               test_a_server_that_cannot_see_gets_a_note_not_an_error,
                test_studio_graphs_follow_the_makers_workflows, test_studio_machine_is_locked_pinned_and_placed,
                test_studio_lock_needs_the_key_and_forwards, test_studio_image_job_end_to_end_then_idle_off,
                test_studio_strangers_and_groups_are_ignored,
@@ -1766,5 +2073,11 @@ if __name__ == "__main__":
     SERVER.shutdown()
     failed = [n for n, ok, _ in RESULTS if not ok]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed" + (f"; FAILED: {', '.join(failed)}" if failed else ""))
-    shutil.rmtree(TMP, ignore_errors=True)
+    # git marks its object files read-only, which Windows will not delete: make each writable and
+    # try again, or every run leaves its test repositories behind in the temp folder.
+    again = lambda func, path, _exc: (os.chmod(path, 0o700), func(path))  # noqa: E731
+    try:
+        shutil.rmtree(TMP, **({"onexc": again} if sys.version_info >= (3, 12) else {"onerror": again}))
+    except OSError:
+        pass
     sys.exit(1 if failed else 0)

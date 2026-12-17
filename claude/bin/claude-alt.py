@@ -24,11 +24,15 @@ MODEL is a name from `claude-alt models`, or any Hugging Face GGUF as hf:<user>/
 
 What these sessions do not have (Anthropic's rules, nothing here can change them): Remote
 Control (it only works on Anthropic's own servers) and auto mode (its safety check would run
-on the other model, so these sessions use Manual: prompts come to this terminal).
+on the other model). A driven session runs commands without asking (The owner's choice, 17 Dec); the owner's
+deny rules and guard hooks still apply. Web search goes through Exa's free search server, and
+pictures and PDFs reach the model (plan step 3h).
 Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, no money).
 """
 import argparse
+import base64
 import datetime as dt
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -40,6 +44,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -107,12 +112,17 @@ SERVER_MODELS = {
     # the 38.58 GB weights and fits a 48 GB card, where q8_0 values (11.4 GB) would not.
     # Sampling: Qwen's thinking-mode settings, which Atomic Chat's own guide for this model uses;
     # Claude Code sends none, so these are what the model runs with.
+    # Pictures (17 Dec): Qwen 4 is a vision model and the repo carries its projector (0.90 GB). The
+    # second shard is the n-gram table (per_layer_token_embd), an input-layer tensor llama.cpp keeps
+    # in system RAM, so the GPU holds about 24.5 GB of weights beside the memory.
     "qwen4": {
         "hf": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
         "hf_file": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
         "lora_url": "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/"
                     "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf",
-        "about": "Qwen 4 35B-A3B uncensored by Atomic Chat, the newest Qwen and the most downloaded uncensored model (Q4_K_M, 38.6 GB, 1M memory)",
+        "mmproj_url": "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/"
+                      "mmproj-Qwen4-35B-A3B-F16.gguf",
+        "about": "Qwen 4 35B-A3B uncensored by Atomic Chat, the newest Qwen and the most downloaded uncensored model (Q4_K_M, 38.6 GB, 1M memory, sees pictures)",
         "min_vram": 48, "ctx": 1048576, "cache_v": "q4_0",
         "extra": ["--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0"],
     },
@@ -147,6 +157,20 @@ def plain_line_endings(path):
 
 SECRET_READ_DENY = ["Read(**/.env*)", "Read(~/.claude/.env.local)", "Read(~/.claude/secrets/**)",
                     "Read(**/*.pem)", "Read(**/*.key)", "Read(**/.credentials*)"]
+# A driven session runs without prompts (The owner's choice, 17 Dec), and in that mode Claude Code no longer
+# asks before writing protected paths such as ~/.claude, so the guard files are denied outright:
+# deny rules hold in every mode. A shell edit of them already meets hooks/block-guard-tamper.sh.
+GUARD_EDIT_DENY = [f"{tool}({path})" for tool in ("Edit", "Write", "MultiEdit", "NotebookEdit")
+                   for path in ("~/.claude/settings.json", "~/.claude/settings.local.json", "~/.claude/hooks/**")]
+
+# Web search (17 Dec): Claude Code's WebSearch runs on Anthropic's servers (a server tool), which an
+# open model server cannot do: the relay leaves it out and the model would answer from memory as
+# "search results". Lanes take the built-in tool away and load Exa's hosted MCP server instead: no
+# account, no key, a daily free limit (measured 17 Dec: current results in 0.7 s).
+SEARCH_MCP_URL = os.environ.get("CLAUDE_ALT_SEARCH_MCP_URL", "https://mcp.exa.ai/mcp")
+SEARCH_TOOL = "mcp__exa__web_search_exa"
+# PDFs (17 Dec): llama.cpp drops a "document" block without a word, so the relay sends its text.
+PDFTOTEXT = os.environ.get("CLAUDE_ALT_PDFTOTEXT", "pdftotext")
 
 
 # --------------------------------------------------------------------------- small helpers
@@ -388,9 +412,12 @@ def model_spec(name):
 
 
 def pod_body(alias, spec, gpu, api_key):
-    # --no-mmproj: -hf would also fetch and load the vision add-on, which a coding session never
-    # uses (the first real crash happened inside it).
-    args = ["-hf", spec["hf"], "--no-mmproj", "--alias", alias, "-c", str(spec["ctx"]), "-ngl", "99", "-fa", "on",
+    # Vision: a model with a pinned projector gets exactly that file (Qwen 4, 17 Dec: screenshots,
+    # Telegram photos and PDF pages are pictures). Every other model keeps --no-mmproj, since -hf
+    # would fetch whichever projector the repo has (12 Dec: a broken host crashed while loading one;
+    # broken hosts are replaced now), and the relay turns pictures into a note for it.
+    vision = ["--mmproj-url", spec["mmproj_url"]] if spec.get("mmproj_url") else ["--no-mmproj"]
+    args = ["-hf", spec["hf"], *vision, "--alias", alias, "-c", str(spec["ctx"]), "-ngl", "99", "-fa", "on",
             "--cache-type-k", spec.get("cache_k", "q8_0"), "--cache-type-v", spec.get("cache_v", "q8_0"),
             "-np", "2", "--kv-unified", "--jinja",
             "--port", str(PORT), "--host", "0.0.0.0"] + list(spec.get("extra", []))
@@ -448,6 +475,7 @@ class Server:
         self._stop = threading.Event()
         self._lease = None
         self.reused = False
+        self.vision = None        # True/False once the server said whether it sees pictures
 
     # -- lifecycle
     def start(self):
@@ -524,6 +552,11 @@ class Server:
                         say("  repair add-on: on." if on else
                             "  repair add-on: off (it did not download; the model works without it).")
                         log("lora_status", pod=self.pod_id, on=on)
+                self.vision = self.vision_status() if self.spec.get("mmproj_url") else False
+                if self.spec.get("mmproj_url") and self.vision is not None:
+                    say("  vision: on." if self.vision else
+                        "  vision: off (pictures reach the model as a short note instead).")
+                    log("vision_status", pod=self.pod_id, on=self.vision)
                 return "ready"
             if up is not None and uptime is not None and up < uptime:
                 resets += 1   # the container started over: a crash the restart policy did not stop
@@ -551,6 +584,17 @@ class Server:
             with urllib.request.urlopen(req, timeout=20) as r:
                 return bool(json.load(r))
         except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+            return None
+
+    def vision_status(self):
+        """True when llama.cpp loaded the projector (/props modalities.vision), False when not,
+        None when it could not be asked."""
+        req = urllib.request.Request(self.url + "/props", headers={"Authorization": f"Bearer {self.key}",
+                                                                   "User-Agent": "claude-alt"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return bool((json.load(r).get("modalities") or {}).get("vision"))
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError, AttributeError):
             return None
 
     def _health(self):
@@ -791,7 +835,78 @@ def _expand_refs(msg, defs):
     return {**msg, "content": content}
 
 
-def adapt_request(body, dropped=frozenset()):
+PICTURE_NOTE = ("[A picture was here. This model server cannot see pictures, so it was left out: tell the user, "
+                "or ask them to describe it.]")
+PDF_NOTE = ("[A PDF was here, but no text could be read from it (a scanned PDF, or pdftotext is missing on this "
+            "computer). Read the file again with the pages parameter to get its pages as pictures.]")
+PDF_TEXT_MAX = 400_000   # characters, about 100k tokens; beyond that, a Read with pages
+_pdf_text = {}           # sha256 of the file -> its text: every turn re-sends the PDF, and the same
+                         # words each time keep the server's prompt cache valid
+
+
+def pdf_to_text(data):
+    """A PDF's text from poppler's pdftotext (on this computer), or "" when it has none or the tool
+    is missing."""
+    key = hashlib.sha256(data).hexdigest()
+    if key not in _pdf_text:
+        text, (fd, path) = "", tempfile.mkstemp(suffix=".pdf")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            r = subprocess.run([PDFTOTEXT, "-enc", "UTF-8", path, "-"], capture_output=True, timeout=120)
+            if r.returncode == 0:
+                text = r.stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            pass
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        _pdf_text[key] = text
+    return _pdf_text[key]
+
+
+def document_text(block):
+    """What a "document" block (a PDF Claude Code read) says, as text an open model server reads:
+    llama.cpp's Anthropic endpoint drops document blocks without a word (server-chat.cpp)."""
+    src = block.get("source") if isinstance(block.get("source"), dict) else {}
+    text = ""
+    if src.get("type") == "text":
+        text = str(src.get("data") or "")
+    elif src.get("type") == "content" and isinstance(src.get("content"), list):
+        text = "\n".join(c.get("text", "") for c in src["content"] if isinstance(c, dict) and c.get("type") == "text")
+    elif src.get("type") == "base64" and "pdf" in str(src.get("media_type") or "").lower():
+        try:
+            text = pdf_to_text(base64.b64decode(src.get("data") or ""))
+        except (ValueError, TypeError):
+            text = ""
+    if not text.strip():
+        return PDF_NOTE
+    if len(text) > PDF_TEXT_MAX:
+        text = text[:PDF_TEXT_MAX] + "\n[The rest of this PDF was cut here; read it with the pages parameter.]"
+    title = block.get("title") if isinstance(block.get("title"), str) and block.get("title") else ""
+    return f"[The text of a PDF{': ' + title if title else ''}]\n{text}"
+
+
+def _media(blocks, images):
+    """Pictures and PDFs in one content list, in a form the model server takes: each PDF becomes its
+    text, and pictures become a short note when the server cannot see (images False)."""
+    out = []
+    for b in blocks:
+        kind = b.get("type") if isinstance(b, dict) else None
+        if kind == "document":
+            out.append({"type": "text", "text": document_text(b)})
+        elif kind == "image" and not images:
+            out.append({"type": "text", "text": PICTURE_NOTE})
+        elif kind == "tool_result" and isinstance(b.get("content"), list):
+            out.append({**b, "content": _media(b["content"], images)})
+        else:
+            out.append(b)
+    return out
+
+
+def adapt_request(body, dropped=frozenset(), images=True):
     """What the relay changes in a /v1/messages body so an open model server takes it:
     - tool search answered here, as Anthropic's server would: a tool marked defer_loading goes up
       only once a tool_reference names it, without the flag (so the placeholder never does), and
@@ -799,6 +914,7 @@ def adapt_request(body, dropped=frozenset()):
     - tool schemas rewritten where llama.cpp refuses them; Anthropic-only fields (strict,
       context_management) and Anthropic's server tools (no input schema) left out; tools the server
       refused earlier in this session (dropped) left out;
+    - each PDF sent as its text, and pictures as a note when the server cannot see (images False);
     - mid-conversation system messages folded (fold_system_messages)."""
     body = dict(body)
     body.pop("context_management", None)
@@ -821,7 +937,14 @@ def adapt_request(body, dropped=frozenset()):
             body.pop("tool_choice", None)
     if refs and isinstance(msgs, list):
         body["messages"] = [_expand_refs(m, defs) for m in msgs]
+    if isinstance(body.get("messages"), list):
+        body["messages"] = [{**m, "content": _media(m["content"], images)}
+                            if isinstance(m, dict) and isinstance(m.get("content"), list) else m
+                            for m in body["messages"]]
     return fold_system_messages(body)
+
+
+NO_VISION = "image input is not supported"   # llama.cpp's answer to a picture without a projector
 
 
 SCHEMA_ERROR = re.compile(r"JSON schema error at (#[^:\s\"]*)")
@@ -852,13 +975,16 @@ def schema_error_tools(payload, body):
 
 class Relay:
     """127.0.0.1 relay between Claude Code and the model server. Forwards every request and streams
-    every answer back unchanged, except that /v1/messages bodies go through adapt_request(), and a
-    "JSON schema error" answer leaves out the tool it names and sends again (at most twice)."""
+    every answer back unchanged, except that /v1/messages bodies go through adapt_request(), a
+    "JSON schema error" answer leaves out the tool it names and sends again, and an "image input is
+    not supported" answer turns pictures into a note for the rest of the session and sends again
+    (at most twice in all), so one picture can never end a session."""
 
-    def __init__(self, upstream):
+    def __init__(self, upstream, images=True):
         u = urllib.parse.urlsplit(upstream.rstrip("/"))
         self.scheme, self.netloc, self.prefix = u.scheme, u.netloc, u.path.rstrip("/")
         self.dropped = set()
+        self.images = images      # False: the server cannot see, so pictures go as a note
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -892,7 +1018,7 @@ class Relay:
         sent = False
         for attempt in range(3):
             if isinstance(body, dict):
-                data = json.dumps(adapt_request(body, self.dropped)).encode()
+                data = json.dumps(adapt_request(body, self.dropped, self.images)).encode()
             if data is not None:
                 headers["Content-Length"] = str(len(data))
             conn = (http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection)(self.netloc, timeout=900)
@@ -906,6 +1032,10 @@ class Relay:
                     if bad:
                         self.dropped |= bad
                         log("tool_dropped", tools=sorted(bad), error=payload[:300].decode("utf-8", "replace"))
+                        continue
+                    if self.images and NO_VISION in payload.decode("utf-8", "replace"):
+                        self.images = False
+                        log("images_off", error=payload[:300].decode("utf-8", "replace"))
                         continue
                 h.send_response(resp.status)
                 for k, v in resp.getheaders():
@@ -984,22 +1114,30 @@ def lane_args(model, about, provider, mode, phone=False):
         # 400 at its first tool call), so the relay answers that half (adapt_request). "auto"
         # was measured to defer nothing here, so "true" (2026-12-12, 2.1.346).
         "env": {"ENABLE_TOOL_SEARCH": "true"},
-        "permissions": {"deny": SECRET_READ_DENY},
+        "permissions": {"deny": SECRET_READ_DENY + GUARD_EDIT_DENY},
         # auto mode sends its safety checks to this model (measured: 10 classifier calls, then a
         # block), so it is taken out of these sessions: not in Shift+Tab, not offered in a prompt.
         "disableAutoMode": "disable",
     }
+    if mode != "ask":
+        # The search server's tools may run in a delegate's allow-list-only run too.
+        overlay["permissions"]["allow"] = ["mcp__exa__*"]
     if phone and mode == "drive":
         overlay["enabledPlugins"] = {PHONE_PLUGIN: True}
-        # Manual mode would stop every reply for a "yes <code>". The plugin itself refuses any chat
-        # outside access.json (assertAllowedChat) and its own token files (assertSendable).
-        overlay["permissions"]["allow"] = ["mcp__plugin_telegram_telegram__*"]
+        # Kept from Manual days: a reply never waits for a "yes <code>". The plugin itself refuses any
+        # chat outside access.json (assertAllowedChat) and its own token files (assertSendable).
+        overlay["permissions"]["allow"].append("mcp__plugin_telegram_telegram__*")
     if mode == "delegate":
         overlay["worktree"] = {"baseRef": "head"}
     notice = (f"This session runs on {about} through {provider}, not on Claude. Everything you read is sent to "
               "that provider, so do not open .env files or other secret files, and never print a secret value: "
-              "refer to variables by name. Remote Control and auto mode are not available in this session; "
-              "permission prompts go to the terminal.")
+              "refer to variables by name. Remote Control and auto mode are not available in this session")
+    notice += ("; commands run without asking. The user's guards still refuse some actions: when one refuses, "
+               "tell the user what was blocked and why; never try to get around a guard." if mode == "drive" else
+               "; permission prompts go to the terminal.")
+    if mode != "ask":
+        notice += (f" To search the web, first load the search tool with ToolSearch (query \"select:{SEARCH_TOOL}\"), "
+                   "then call it; read a page with WebFetch. The built-in WebSearch is not available here.")
     # The owner's ask (15 Dec): replies laid out like Opus's, never cut shorter.
     notice += (" Lay out every answer so it is easy to read and navigate: a short title for each part, short "
                "paragraphs, bulleted or numbered lists, and tables where they help. That is about layout, not "
@@ -1021,11 +1159,18 @@ def lane_args(model, about, provider, mode, phone=False):
                    "fitting emoji at the start of an item where it helps the eye (✅ done, ⚠️ risk, 📌 open, "
                    "📝 decision); and the questions for the user last, as a numbered list. Give the same content "
                    "and depth as in the terminal.")
-    # Driven sessions: edits without a prompt, commands still ask unless allow-listed (The owner's yes,
-    # 15 Dec). Headless uses stay in Manual with --permission-prompts none (only the allow list).
-    args = ["--settings", json.dumps(overlay), "--fallback-model", model,
-            "--permission-mode", "acceptEdits" if mode == "drive" else "manual",
-            "--effort", "xhigh", "--append-system-prompt", notice]
+    # Driven sessions run commands without asking (The owner's choice, 17 Dec: the owner was answering yes to every
+    # prompt anyway); the owner's deny rules and PreToolUse hooks still apply in that mode (docs:
+    # permission-modes, hooks-guide). Headless uses stay in Manual with --permission-prompts none
+    # (only the allow list).
+    args = ["--settings", json.dumps(overlay)]
+    if mode != "ask":
+        # Both options take several values, so each is followed by another option, never by a prompt.
+        args += ["--disallowedTools", "WebSearch",
+                 "--mcp-config", json.dumps({"mcpServers": {"exa": {"type": "http", "url": SEARCH_MCP_URL}}})]
+    args += ["--fallback-model", model,
+             "--permission-mode", "bypassPermissions" if mode == "drive" else "manual",
+             "--effort", "xhigh", "--append-system-prompt", notice]
     if phone and mode == "drive":
         args += ["--channels", f"plugin:{PHONE_PLUGIN}"]
     if mode in ("ask", "delegate"):
@@ -1097,7 +1242,7 @@ def cmd_drive(ns, passthrough):
     try:
         server.start()
         keep = guard_console_close(server)
-        relay = Relay(server.url)
+        relay = Relay(server.url, images=server.vision is not False)
         env = lane_env(relay.url, server.key, alias, spec["ctx"], "server")
         phone = TELEGRAM_ENV.exists() and not ns.no_phone
         if phone:
@@ -1105,8 +1250,8 @@ def cmd_drive(ns, passthrough):
         argv = [resolve_claude()] + lane_args(alias, spec["about"], "your Runpod GPU server", "drive",
                                               phone=phone) + passthrough
         if phone:
-            say("phone: message your Telegram bot to talk to this session; approve a prompt there with "
-                "'yes <code>'. Only one claude-alt session holds the bot at a time.")
+            say("phone: message your Telegram bot to talk to this session. Only one claude-alt session "
+                "holds the bot at a time.")
         say("opening Claude Code on it. Exit Claude Code as usual; the server is deleted after.")
         rc = run_claude(argv, env).returncode
     finally:
@@ -1124,7 +1269,7 @@ def cmd_ask(ns):
     relay = None
     try:
         server.start()
-        relay = Relay(server.url)
+        relay = Relay(server.url, images=server.vision is not False)
         env = lane_env(relay.url, server.key, alias, spec["ctx"], ns.route)
         argv = [resolve_claude(), "-p", ns.text] + lane_args(alias, spec["about"], "your Runpod GPU server", "ask")
         r = run_claude(argv, env, capture=True)
@@ -1148,7 +1293,7 @@ def cmd_delegate(ns):
     relay = None
     try:
         server.start()
-        relay = Relay(server.url)
+        relay = Relay(server.url, images=server.vision is not False)
         env = lane_env(relay.url, server.key, alias, spec["ctx"], ns.route)
         argv = [resolve_claude(), "-p", ns.text, "-w", name] + lane_args(alias, spec["about"], "your Runpod GPU server", "delegate")
         r = run_claude(argv, env, cwd=top, capture=True)

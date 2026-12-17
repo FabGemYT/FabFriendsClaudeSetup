@@ -912,7 +912,7 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   | --- | --- | --- | --- |
   | `claude` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | everything, 99% of the time |
   | `claude-chrome` | Opus 5.5 at 1M, effort xhigh (modelSettings) | Max plan | same, with the browser bridge on |
-  | `claude-alt [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default Atomic Chat's Qwen 4 35B-A3B uncensored (Q4_K_M, 1M memory, repair add-on, 48 GB card); also `qwen38` (the video's), `qwen38-small`, `qwen38-huihui` | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
+  | `claude-alt [model]` | any Hugging Face GGUF in llama.cpp on the owner's own Runpod GPU; default Atomic Chat's Qwen 4 35B-A3B uncensored (Q4_K_M, 1M memory, repair add-on, sees pictures, 48 GB card); web search through Exa, PDFs as text, driven sessions without prompts; also `qwen38` (the video's), `qwen38-small`, `qwen38-huihui` | Runpod, per second, prepaid | trying open models; overflow when the Max week runs out |
   | `claude-alt studio` | a Telegram bot, no Claude in the loop, plain English: Qwen-Image 2.1 Uncensored Omni (pictures, photo edits), Sulphur 3 = uncensored MiniMax H3 (clips with sound, from words, a photo, two photos, or reference photos), in ComfyUI on the owner's own Runpod GPU | Runpod, per second, prepaid; $10 a day | The owner's private images and videos, from the owner's phone |
 
   **`claude-alt` (2026-12-12, the owner's decision; plan, sources and status in `hq/CLAUDE_ALT_PLAN.md`).**
@@ -940,7 +940,7 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     #/..."): the relay leaves out the tool with that path, logs `tool_dropped`, and sends again.
   - `--fallback-model` is the route's own model. Never auto mode: it stays ON with a non-Claude
     model and sends its classifier calls to that model (10 calls, then "could not evaluate this
-    action", a block). Driven sessions use `acceptEdits` and headless ones `manual`, and since 15 Dec
+    action", a block). Driven sessions use `bypassPermissions` since 17 Dec (`acceptEdits` before) and headless ones `manual`, and since 15 Dec
     every session sets `disableAutoMode`. Headless uses add `--permission-prompts none`, so only what the
     allow list permits runs; `ask` also gets `--tools Read,Grep,Glob,WebFetch --strict-mcp-config`
     because Edit and Write are on the allow list.
@@ -1030,8 +1030,8 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     without, and the launcher prints "repair add-on: on/off" from `/lora-adapters`. **Thinking:**
     `--effort xhigh` on every launch; the template turns it into "Reasoning effort is set to xhigh"
     (checked with `/apply-template`; it accepts low, high, xhigh and refuses max). **Prompts:**
-    driven sessions open in `acceptEdits`, and `disableAutoMode` takes auto mode out of the session
-    (measured: Shift+Tab cycles accept edits, plan, manual). **Writing:** the notice asks for answers
+    driven sessions opened in `acceptEdits` (15 Dec) and run in `bypassPermissions` since 17 Dec
+    (below); `disableAutoMode` takes auto mode out of the session. **Writing:** the notice asks for answers
     laid out to be easy to read and navigate, never shorter; phone sessions also get the layout of
     the 12 Dec reply the owner liked best (emoji and UPPERCASE title, 1️⃣-style section numbers, ═ lines
     between parts, • bullets, ✅/⚠️/📌 markers, the owner's questions last as a numbered list), in plain
@@ -1040,6 +1040,42 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     favourite.
     claude.ai connectors never load in these sessions (`ANTHROPIC_AUTH_TOKEN` is set; docs): the
     Supabase, Vercel and GitHub CLIs do the same jobs.
+  - **Used like Opus (17 Dec, the owner's choices; plan 3h).** Three silent failures found that day with the
+    real Claude Code 2.1.351 against the fake server, each fixed and pinned in the tests:
+    **Web search:** Claude Code's WebSearch asks the API to run Anthropic's server-side search
+    (`web_search_20250305`); the relay leaves server tools out, so the model answered from memory and
+    Claude Code labelled that "Web search results". Lanes now pass `--disallowedTools WebSearch` and
+    `--mcp-config` with Exa's hosted MCP server (`https://mcp.exa.ai/mcp`: no account, no key, a
+    daily free limit; `web_search_exa` and `web_fetch_exa`); the notice names the ToolSearch query
+    (`select:mcp__exa__web_search_exa`), and `mcp__exa__*` is allowed so delegate's allow-list runs
+    can search. `ask` is unchanged. Searches go to Exa. Brave dropped its free plan, Tavily needs a
+    sign-up. **Photos:** a picture (Read, a pasted screenshot, a Telegram photo, which the plugin
+    hands over as `image_path`) is an `image` block, and llama.cpp without a projector answers
+    "image input is not supported" (server-common.cpp) on that request and every later one. Qwen 4
+    now starts with `--mmproj-url` (its F16 projector, 0.90 GB) and the launcher prints "vision:
+    on/off" from `/props` (`modalities.vision`); every other model keeps `--no-mmproj`. The relay
+    sends a note in place of each picture when the server cannot see (status off at start, or that
+    error mid-session, after which it resends). The 12 Dec crash that turned vision off was a broken
+    host (commit 7ed4dbd). The second shard of the Qwen 4 GGUF is the n-gram table
+    (`per_layer_token_embd`), an input-layer tensor llama.cpp keeps in system RAM. **PDFs:** Read
+    sends a `document` block, which llama.cpp's Anthropic converter drops without a word
+    (server-chat.cpp); the relay sends its `pdftotext` text instead (cached per file, so every turn
+    sends the same words and the prompt cache holds), or a note to read it again with `pages` (page
+    pictures) when there is no text. **No prompts:** driven sessions run in `bypassPermissions`. Deny
+    rules and PreToolUse hooks still apply in that mode (docs; measured 17 Dec in a driven run: a
+    `.env` read and an edit of `~/.claude/settings.json` were refused by the deny rules, a push to
+    main by block-main-push.sh), but protected paths stop asking, so the lane denies Edit, Write,
+    MultiEdit and NotebookEdit on `~/.claude/settings.json`, `settings.local.json` and `hooks/**`
+    (a write into hooks was refused). The notice tells the model to report a guard's refusal, never
+    to work around it. The owner's `skipDangerousModePermissionPrompt` already skips the mode's warning.
+    **Measured live 17 Dec ($0.75):** a real driven session on an A40 searched (Exa found llama.cpp
+    v1.2.0), described a test picture exactly (red circle, the number 58), quoted a PDF word for
+    word and ran a command without asking, in 48.2 s and 7 turns; an L40S did the same in 55.9 s.
+    A40: read 2,525 tokens/s, wrote 80; L40S: read 1,684, wrote 102 (reading, which Claude Code
+    does most, does not follow the GPU: the n-gram table is on the CPU). Starts took 5.1 to 8.5 min
+    that day because llama.cpp's `-hf` download runs over one connection (~150 MB/s; 1.1 to 1.6 min
+    on 15 Dec); `GET /v2/pods/{id}/logs` (Runpod v2, server-sent events) shows where a start spends
+    its time, until the pod has run long enough that only its last ~120 lines come back.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served
