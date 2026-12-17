@@ -77,7 +77,11 @@ RUNPOD_API = os.environ.get("CLAUDE_ALT_RUNPOD_API", "https://api.runpod.io/v2")
 HF_API = os.environ.get("CLAUDE_ALT_HF_API", "https://huggingface.co/api")
 # Runpod's HTTPS address for a pod's port; the tests point this at a local fake.
 PROXY_URL = os.environ.get("CLAUDE_ALT_PROXY_URL", "https://{pod}-{port}.proxy.runpod.net")
-IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda"   # CUDA 12.8 build, so hosts need CUDA >= 12.8
+# llama.cpp's official CUDA 12.8 build (hosts need CUDA >= 12.8), pinned to the release every live
+# check ran on (v1.2.0 of 16 Dec, the same digest as `server-cuda` that day). The plain tag moves
+# with each release, and December's updates gave other Qwen 4 users slowdowns and garbled output
+# (plan 3i), so a new release comes in on purpose, after a test.
+IMAGE = "ghcr.io/ggml-org/llama.cpp:server-cuda-v1.2.0"
 MIN_CUDA = "12.8"
 PORT = 8080
 POD_PREFIX = "claude-alt-"
@@ -108,13 +112,15 @@ SERVER_MODELS = {
     # build at the root and a single-file build in recompute-20261205/), so the file is pinned:
     # shard 1 of the split build, whose shard 2 is only the n-gram lookup table, fetched beside it.
     # Memory (15 Dec): trained for 1,048,576 tokens. Only 10 of its 40 layers keep a cache (2 KV
-    # heads of 256): 10,880 bytes a token at q8_0, 8,320 with q4_0 values, so 1M is 8.7 GB beside
-    # the 38.58 GB weights and fits a 48 GB card, where q8_0 values (11.4 GB) would not.
+    # heads of 256): 10,880 bytes a token at q8_0, so 1M is 11.4 GB.
     # Sampling: Qwen's thinking-mode settings, which Atomic Chat's own guide for this model uses;
     # Claude Code sends none, so these are what the model runs with.
     # Pictures (17 Dec): Qwen 4 is a vision model and the repo carries its projector (0.90 GB). The
     # second shard is the n-gram table (per_layer_token_embd), an input-layer tensor llama.cpp keeps
-    # in system RAM, so the GPU holds about 24.5 GB of weights beside the memory.
+    # in system RAM, so the GPU holds about 24.5 GB of weights beside the memory: q8_0 keys and
+    # values fit a 48 GB card. Until 17 Dec the values were q4_0 (thought needed to fit), but the
+    # official image compiles fast attention only for matching pairs, so for every token written
+    # that mix converted the whole cache to f16: 79.6 tokens/s at 32.5k, 70.3 at 50.9k (plan 3i).
     "qwen4": {
         "hf": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
         "hf_file": "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
@@ -123,7 +129,7 @@ SERVER_MODELS = {
         "mmproj_url": "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/"
                       "mmproj-Qwen4-35B-A3B-F16.gguf",
         "about": "Qwen 4 35B-A3B uncensored by Atomic Chat, the newest Qwen and the most downloaded uncensored model (Q4_K_M, 38.6 GB, 1M memory, sees pictures)",
-        "min_vram": 48, "ctx": 1048576, "cache_v": "q4_0",
+        "min_vram": 48, "ctx": 1048576,
         "extra": ["--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0"],
     },
     "qwen38-huihui": {
@@ -438,20 +444,73 @@ def pod_body(alias, spec, gpu, api_key):
         # llama.cpp every few seconds for minutes). Stopped, it reads EXITED and we move on.
         "restarts": {"policy": "NEVER"},
     }
-    if spec.get("lora_url"):
-        # llama.cpp's --lora reads only a local file, so the container starts through a shell that
-        # fetches the add-on first (curl is in the image: its HEALTHCHECK uses it), then runs the
-        # same llama-server with the same arguments ("$@" is cmd). No add-on, no failure: it starts
-        # without it, and the launcher says which (lora_status).
-        body["entrypoint"] = ["/bin/sh", "-c", LORA_START, "sh"]
-        body["env"]["LORA_URL"] = spec["lora_url"]
+    if spec.get("lora_url") or spec.get("hf_file"):
+        # Such a model starts through START_SCRIPT, which runs the same llama-server with the same
+        # arguments ("$@" is cmd) after fetching the repair add-on and, for a pinned file, the model.
+        body["entrypoint"] = ["/bin/sh", "-c", START_SCRIPT, "sh"]
+        if spec.get("lora_url"):
+            body["env"]["LORA_URL"] = spec["lora_url"]
+        if spec.get("hf_file"):
+            body["env"]["MODEL_URLS"] = " ".join(model_urls(spec))
     return body
 
 
+def model_urls(spec):
+    """Download addresses of a pinned model file and, for a split GGUF, every other shard of it."""
+    repo, name = spec["hf"].partition(":")[0], spec["hf_file"]
+    split = re.search(r"-00001-of-(\d{5})\.gguf$", name)
+    names = [f"{name[:split.start()]}-{i:05d}-of-{split.group(1)}.gguf" for i in range(1, int(split.group(1)) + 1)] \
+        if split else [name]
+    return [f"https://huggingface.co/{repo}/resolve/main/{n}" for n in names]
+
+
+# The start of a model with a repair add-on or a pinned file. The add-on first: llama.cpp's --lora
+# reads only a local file, so curl (in the image: its HEALTHCHECK uses it) fetches it; no add-on, no
+# failure, and the launcher says which (lora_status). Then the model: llama.cpp's own download runs
+# one connection a file (common/download.cpp), which took 4 min 23 s for the 39.5 GB on 17 Dec and
+# 1.6 min on 15 Dec, the host decides. So aria2c, installed at start, fetches every shard and the
+# projector side by side over 16 connections a file, the studio's proven way (PR #92), and
+# llama-server starts from those files. The install does not stop at a failed `apt-get update`:
+# the CUDA base image also lists NVIDIA's own package source, and one bad source must not block
+# Ubuntu's aria2. Anything wrong on that path deletes the partial files (the 60 GB disk cannot
+# hold a second copy) and starts exactly as before: llama.cpp downloads them.
 LORA_FILE = "/tmp/repair-lora.gguf"
-LORA_START = (f'L=; if curl -fsSL --retry 3 --max-time 120 -o {LORA_FILE} "$LORA_URL"; then L="--lora {LORA_FILE}"; '
-              'else echo "claude-alt: the repair add-on did not download; starting without it" >&2; fi; '
-              'exec /app/llama-server $L "$@"')
+START_SCRIPT = f"""set -f
+L=
+if [ -n "${{LORA_URL:-}}" ]; then
+  if curl -fsSL --retry 3 --max-time 120 -o {LORA_FILE} "$LORA_URL"; then L="--lora {LORA_FILE}"
+  else echo "claude-alt: the repair add-on did not download; starting without it" >&2; fi
+fi
+if [ -n "${{MODEL_URLS:-}}" ]; then
+  t=$(date +%s) ok=no P= prev=
+  for a in "$@"; do [ "$prev" = --mmproj-url ] && P=$a; prev=$a; done
+  if {{ command -v aria2c > /dev/null 2>&1 || {{ apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends aria2; }} > /tmp/claude-alt-apt.log 2>&1; }} && mkdir -p /models; then
+    ok=yes pids=
+    for u in $MODEL_URLS $P; do
+      aria2c -q -x 16 -s 16 -k 64M --max-tries=10 --retry-wait=3 --file-allocation=none --allow-overwrite=true --auto-file-renaming=false -d /models -o "${{u##*/}}" "$u" &
+      pids="$pids $!"
+    done
+    for p in $pids; do wait "$p" || ok=no; done
+  fi
+  if [ "$ok" = yes ]; then
+    echo "claude-alt: model downloaded in $(( $(date +%s) - t )) s, 16 connections a file" >&2
+    F=${{MODEL_URLS%% *}} skip=
+    for a in "$@"; do
+      shift
+      if [ -n "$skip" ]; then skip=; continue; fi
+      case "$a" in -hf|-hff|--mmproj-url) skip=1; continue ;; esac
+      set -- "$@" "$a"
+    done
+    if [ -n "$P" ]; then set -- --mmproj "/models/${{P##*/}}" "$@"; fi
+    set -- -m "/models/${{F##*/}}" "$@"
+  else
+    echo "claude-alt: the fast download did not work; llama.cpp downloads the model itself" >&2
+    command -v aria2c > /dev/null 2>&1 || tail -n 3 /tmp/claude-alt-apt.log >&2 2> /dev/null
+    rm -rf /models
+  fi
+fi
+exec /app/llama-server $L "$@"
+"""
 
 
 MAX_MACHINES = 3   # machines tried per launch before giving up

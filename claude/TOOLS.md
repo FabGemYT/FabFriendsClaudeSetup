@@ -963,7 +963,8 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     window deletes it first; leftovers are deleted at the next start; `claude-alt server-stop`
     deletes them all. Cheapest in-stock NVIDIA card that fits, $1.50/hour ceiling unless
     `--max-price`, price printed before anything starts and the cost after. Image
-    `ghcr.io/ggml-org/llama.cpp:server-cuda` (needs CUDA 12.8 hosts), locked with a per-session
+    `ghcr.io/ggml-org/llama.cpp:server-cuda-v1.2.0` (needs CUDA 12.8 hosts; pinned since 17 Dec,
+    plan 3i: the plain `server-cuda` tag moves with every release), locked with a per-session
     `--api-key`, reached at `https://<pod>-8080.proxy.runpod.net`; Cloudflare there closes a
     request that sends nothing for 100 seconds.
   - Measured live on 2026-12-12 (6 launches, about $0.30 in all, every pod deleted): a working
@@ -1017,9 +1018,12 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     in 1.1 minutes on an A40, answered correctly ($0.01), and as a delegate fixed a bug and
     committed it in 5 turns ($0.02). The video's Qwen 3.8 stays available as `qwen38`.
   - Like the owner's Opus sessions (15 Dec, the owner's choices; plan 3g). **Memory:** Qwen 4 is trained for
-    1,048,576 tokens and now gets all of it: `-c 1048576` with q8_0 keys and q4_0 values. Only 10 of
-    its 40 layers keep a cache, so that is 8.7 GB beside the 38.58 GB weights and fits a 48 GB card
-    (q8_0 values, 11.4 GB, would not). Measured on an A40: loads, `n_ctx` 1048576. **Sampling:**
+    1,048,576 tokens and now gets all of it: `-c 1048576` with q8_0 keys and values, 11.4 GB (only 10
+    of its 40 layers keep a cache). The GPU holds about 24.5 GB of the weights (the n-gram table stays
+    in system RAM), so that fits a 48 GB card. The values were q4_0 until 17 Dec, thought needed to
+    fit; but the official image compiles fast attention only for matching pairs
+    (`GGML_CUDA_FA_QUANTS` default), so that mix converted the whole cache to f16 for every token
+    written, slower as the chat grew (plan 3i). Measured on an A40: loads, `n_ctx` 1048576. **Sampling:**
     Qwen's thinking-mode settings (`--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0`), the ones Atomic
     Chat's own guide for this model uses; Claude Code sends no sampling fields, so the server's
     defaults are what the model runs with (llama.cpp's generic ones until 15 Dec). **Repair
@@ -1072,10 +1076,18 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     v1.2.0), described a test picture exactly (red circle, the number 58), quoted a PDF word for
     word and ran a command without asking, in 48.2 s and 7 turns; an L40S did the same in 55.9 s.
     A40: read 2,525 tokens/s, wrote 80; L40S: read 1,684, wrote 102 (reading, which Claude Code
-    does most, does not follow the GPU: the n-gram table is on the CPU). Starts took 5.1 to 8.5 min
+    does most, did not follow the GPU; the cause is not pinned down). Starts took 5.1 to 8.5 min
     that day because llama.cpp's `-hf` download runs over one connection (~150 MB/s; 1.1 to 1.6 min
     on 15 Dec); `GET /v2/pods/{id}/logs` (Runpod v2, server-sent events) shows where a start spends
     its time, until the pod has run long enough that only its last ~120 lines come back.
+  - **Fast start (17 Dec, plan 3i).** A model with a pinned file (Qwen 4) starts through
+    `/bin/sh -c`: the repair add-on by curl, then aria2c (apt-installed at start; a failed
+    `apt-get update` does not stop it) fetches both shards and the projector over 16 connections a
+    file, and llama-server starts from `/models` with `-m` and `--mmproj`. Any failure deletes the
+    partial files and starts with `-hf` exactly as before; the pod log says which ("model downloaded
+    in N s"). Measured on an A40: 50 s, ready in 1.0 minute (8.5 before); with q8_0 values it wrote
+    86.0, 84.9 and 75.8 tokens/s at 33k, 52k and 207k tokens (79.6 and 70.3 at 33k and 51k with
+    q4_0 values), and the real driven session passed in 55.7 s. Other models keep `-hf`.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served

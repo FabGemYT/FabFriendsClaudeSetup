@@ -664,7 +664,8 @@ def test_ipv4_is_tried_first():
 def test_pod_body_is_locked_leased_and_correct():
     body = CA.pod_body("qwen38", CA.SERVER_MODELS["qwen38"],
                        {"id": "NVIDIA RTX A6000", "cloud": "COMMUNITY", "price": 0.33}, "secret-key")
-    check(body["image"] == "ghcr.io/ggml-org/llama.cpp:server-cuda", "official llama.cpp CUDA image")
+    check(body["image"] == CA.IMAGE == "ghcr.io/ggml-org/llama.cpp:server-cuda-v1.2.0",
+          "official llama.cpp CUDA image, pinned to the release every live check ran on")
     check(body["env"] == {"LLAMA_API_KEY": "secret-key"}, "the server is locked with the session key")
     args = " ".join(body["cmd"])
     for needle in ("-hf JonathanColetti/Qwen3.8-27B-Uncensored-GGUF:Q6_K", "--alias qwen38", "-c 131072",
@@ -678,20 +679,142 @@ def test_pod_body_is_locked_leased_and_correct():
     check("entrypoint" not in body and "--cache-type-v q8_0" in args, "other models keep the image's own start and q8 values")
     q4 = CA.pod_body("qwen4", CA.SERVER_MODELS["qwen4"], {"id": "NVIDIA RTX A6000", "cloud": "COMMUNITY", "price": 0.33}, "k")
     a4 = " ".join(q4["cmd"])
-    for needle in ("-c 1048576", "--cache-type-k q8_0", "--cache-type-v q4_0",
+    for needle in ("-c 1048576", "--cache-type-k q8_0", "--cache-type-v q8_0",
                    "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0", "--jinja"):
-        check(needle in a4, f"Qwen 4: 1M memory, q8 keys and q4 values, Qwen's thinking sampling: {needle!r} in {a4}")
+        check(needle in a4, f"Qwen 4: 1M memory, q8 keys and values, Qwen's thinking sampling: {needle!r} in {a4}")
+    check("q4_0" not in a4, "no q8_0/q4_0 mix: the official image has no fast attention for it (plan 3i)")
     c4 = q4["cmd"]
     check("--no-mmproj" not in c4 and c4[c4.index("--mmproj-url") + 1] ==
           "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-F16.gguf",
           f"Qwen 4 sees pictures: its own F16 projector, pinned by URL: {a4}")
     check(c4[:4] == ["-hf", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "-hff",
                      "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"], f"the pinned model file still comes first: {c4[:4]}")
-    check(q4["entrypoint"] == ["/bin/sh", "-c", CA.LORA_START, "sh"] and q4["env"]["LORA_URL"].endswith(
+    check(q4["entrypoint"] == ["/bin/sh", "-c", CA.START_SCRIPT, "sh"] and q4["env"]["LORA_URL"].endswith(
           "/Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf") and q4["env"]["LLAMA_API_KEY"] == "k",
           "Qwen 4 starts through a shell that fetches the repair add-on, still locked with the key")
-    check('exec /app/llama-server $L "$@"' in CA.LORA_START and "curl -fsSL" in CA.LORA_START
-          and "starting without it" in CA.LORA_START, "the same server and arguments, with or without the add-on")
+    check(q4["env"]["MODEL_URLS"].split() == [
+          "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf",
+          "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf"],
+          f"and the shell is given both shards of the pinned file to fetch fast: {q4['env'].get('MODEL_URLS')}")
+    check('exec /app/llama-server $L "$@"' in CA.START_SCRIPT and "curl -fsSL" in CA.START_SCRIPT
+          and "starting without it" in CA.START_SCRIPT and "aria2c -q -x 16 -s 16" in CA.START_SCRIPT,
+          "the same server and arguments, with or without the add-on; the model over 16 connections a file")
+
+
+FAKE_ARIA2C = """#!/bin/sh
+echo "$*" >> "$LOG/aria2c.log"
+d= o=
+while [ $# -gt 1 ]; do
+  case "$1" in -d) d=$2; shift ;; -o) o=$2; shift ;; esac
+  shift
+done
+mkdir -p "$d"
+echo partial > "$d/$o"
+if [ -n "$FAIL_URL" ]; then case "$1" in *"$FAIL_URL"*) exit 3 ;; esac; fi
+echo "$1" > "$d/$o"
+"""
+FAKE_APT = """#!/bin/sh
+echo "$*" >> "$LOG/apt-get.log"
+[ -n "$APT_FAIL" ] && { echo "E: Unable to locate package aria2"; exit 100; }
+case "$*" in update*) [ -n "$UPDATE_FAIL" ] && { echo "E: The repository 'https://developer.download.nvidia.com/compute/cuda/repos' is not signed."; exit 100; } ;; esac
+case "$*" in *install*aria2*) cp "$LOG/aria2c.fake" "$BIN/aria2c" ;; esac
+exit 0
+"""
+FAKE_CURL = """#!/bin/sh
+echo "$*" >> "$LOG/curl.log"
+[ -n "$CURL_FAIL" ] && exit 22
+while [ $# -gt 0 ]; do [ "$1" = -o ] && o=$2; shift; done
+echo lora > "$o"
+"""
+FAKE_LLAMA_SERVER = """#!/bin/sh
+for a in "$@"; do echo "$a"; done > "$LOG/server-args"
+"""
+
+
+def test_start_script_fetches_fast_and_falls_back_to_todays_start():
+    """START_SCRIPT runs for real under dash (Ubuntu's /bin/sh; Git for Windows has it too) with fake
+    apt-get, aria2c, curl and llama-server. Only its fixed paths move into the test folder."""
+    shell = shutil.which("dash") or shutil.which("sh")
+    check(shell, "a POSIX shell to run the start script")
+    spec = CA.SERVER_MODELS["qwen4"]
+    cmd = CA.pod_body("qwen4", spec, {"id": "NVIDIA A40", "cloud": "SECURE", "price": 0.59}, "k")["cmd"]
+    urls = CA.model_urls(spec)
+    shard1, shard2 = (u.rsplit("/", 1)[1] for u in urls)
+    projector = spec["mmproj_url"].rsplit("/", 1)[1]
+    check(CA.model_urls({"hf": "a/b:Q4_K_M", "hf_file": "sub/M-Q4_K_M.gguf"}) == [
+          "https://huggingface.co/a/b/resolve/main/sub/M-Q4_K_M.gguf"]
+          and CA.model_urls({"hf": "a/b", "hf_file": "M-00001-of-00003.gguf"}) == [
+          f"https://huggingface.co/a/b/resolve/main/M-0000{i}-of-00003.gguf" for i in (1, 2, 3)],
+          "one file, or every shard of a split, from the repo without its quant tag")
+    check(all(p in CA.START_SCRIPT for p in ("-d /models", "rm -rf /models", "exec /app/llama-server", "/tmp/repair-lora.gguf")),
+          "the script's real paths")
+    root = TMP / "start"
+    s = str(root).replace("\\", "/")
+    R = f"/{s[0].lower()}{s[2:]}" if re.match(r"^[A-Za-z]:/", s) else s   # how MSYS's dash spells C:\...
+    script = (CA.START_SCRIPT.replace("/tmp/", f"{R}/tmp/").replace("/models", f"{R}/models")
+              .replace("/app/llama-server", f"{R}/llama-server"))
+    today = [a for i, a in enumerate(cmd)   # the arguments without the model's download flags
+             if a not in ("-hf", "-hff", "--mmproj-url") and (i == 0 or cmd[i - 1] not in ("-hf", "-hff", "--mmproj-url"))]
+    lora = ["--lora", f"{R}/tmp/repair-lora.gguf"]
+    fast = ["-m", f"{R}/models/{shard1}", "--mmproj", f"{R}/models/{projector}"]
+
+    def run(args=cmd, aria2c=False, lora_url=True, **fail):
+        shutil.rmtree(root, ignore_errors=True)
+        for d in ("bin", "tmp", "log"):
+            (root / d).mkdir(parents=True)
+        for path, text in ((root / "log" / "aria2c.fake", FAKE_ARIA2C), (root / "bin" / "apt-get", FAKE_APT),
+                           (root / "bin" / "curl", FAKE_CURL), (root / "llama-server", FAKE_LLAMA_SERVER)):
+            path.write_text(text, encoding="utf-8", newline="\n")
+        if aria2c:
+            shutil.copy(root / "log" / "aria2c.fake", root / "bin" / "aria2c")
+        env = {"PATH": os.pathsep.join([str(root / "bin"), str(Path(shell).parent)]), "LOG": f"{R}/log", "BIN": f"{R}/bin",
+               "MODEL_URLS": " ".join(urls), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")}
+        if lora_url:
+            env["LORA_URL"] = spec["lora_url"]
+        env.update({k.upper(): v for k, v in fail.items()})
+        r = subprocess.run([shell, "-c", script, "sh", *args], env=env, capture_output=True, text=True, timeout=60)
+        out = root / "log" / "server-args"
+        logs = {n: (root / "log" / f"{n}.log").read_text().splitlines() if (root / "log" / f"{n}.log").exists() else []
+                for n in ("aria2c", "apt-get", "curl")}
+        return (out.read_text().splitlines() if out.exists() else None), r.stderr, logs
+
+    args, err, logs = run()
+    check(args == lora + fast + today, f"fast path: the add-on, the downloaded files, then every other argument: {args} | {err}")
+    check(sorted(p.name for p in (root / "models").iterdir()) == sorted([shard1, shard2, projector]) and all(
+          (root / "models" / n).read_text().strip().endswith(n) for n in (shard1, shard2, projector)),
+          "both shards and the projector, complete")
+    check(len(logs["aria2c"]) == 3 and all("-x 16 -s 16" in line for line in logs["aria2c"]), f"16 connections a file: {logs['aria2c']}")
+    check(logs["apt-get"] == ["update -qq", "install -y -qq --no-install-recommends aria2"], f"aria2c installed at start: {logs['apt-get']}")
+    check(re.search(r"model downloaded in \d+ s, 16 connections a file", err), f"the pod log says how long: {err}")
+
+    args, err, logs = run(aria2c=True)
+    check(args == lora + fast + today and logs["apt-get"] == [], f"aria2c already there: no install ({logs['apt-get']})")
+
+    args, err, logs = run(update_fail="1")
+    check(args == lora + fast + today and logs["apt-get"][-1].startswith("install"),
+          f"one bad package source (NVIDIA's) does not block Ubuntu's aria2: still fast: {args}")
+
+    args, err, logs = run(apt_fail="1")
+    check(args == lora + cmd, f"aria2c will not install: exactly today's start (llama.cpp downloads): {args}")
+    check(not (root / "models").exists() and logs["aria2c"] == [], "nothing fetched, nothing left")
+    check("fast download did not work" in err and "Unable to locate package aria2" in err, f"and the pod log says why: {err}")
+
+    args, err, logs = run(fail_url="-00002-of-")
+    check(args == lora + cmd, f"one file fails: today's start: {args}")
+    check(len(logs["aria2c"]) == 3 and not (root / "models").exists(),
+          "every file was tried, and the partial ones are deleted (the 60 GB disk cannot hold two copies)")
+    check("fast download did not work" in err and "Unable to locate" not in err, f"no install log for a download failure: {err}")
+
+    bare = CA.pod_body("m", {**spec, "mmproj_url": None, "lora_url": None}, {"id": "x", "cloud": "SECURE", "price": 1}, "k")
+    check(bare["env"].get("MODEL_URLS") and "LORA_URL" not in bare["env"] and "--no-mmproj" in bare["cmd"],
+          "a pinned file alone still starts through the script")
+    args, err, logs = run(args=bare["cmd"], lora_url=False)
+    plain = [a for i, a in enumerate(bare["cmd"]) if a not in ("-hf", "-hff") and bare["cmd"][max(i - 1, 0)] not in ("-hf", "-hff")]
+    check(args == ["-m", f"{R}/models/{shard1}"] + plain and logs["curl"] == [] and len(logs["aria2c"]) == 2,
+          f"no projector and no add-on: only the model is fetched, nothing else is added: {args}")
+
+    args, err, logs = run(curl_fail="1")
+    check(args == fast + today and "starting without it" in err, f"the add-on fails: started without it, still fast: {args}")
 
 
 def test_lane_args_carry_every_safeguard():
@@ -2043,6 +2166,7 @@ if __name__ == "__main__":
                test_pinned_file_beats_an_ambiguous_quant,
                test_gpu_choice_cheapest_fitting_nvidia_in_stock, test_a_card_that_just_failed_goes_last,
                test_ipv4_is_tried_first, test_pod_body_is_locked_leased_and_correct,
+               test_start_script_fetches_fast_and_falls_back_to_todays_start,
                test_lane_args_carry_every_safeguard, test_tool_search_is_answered_by_the_relay,
                test_schemas_llama_cpp_refuses_are_rewritten, test_a_tool_the_server_still_refuses_is_left_out,
                test_saved_model_is_put_back,
