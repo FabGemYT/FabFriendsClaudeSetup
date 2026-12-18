@@ -1133,6 +1133,12 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     does: Claude Code joins answers that share an id into one message. *Live (A40, $0.02):* Qwen told
     to keep checking a file that never changes thought again only after the note (834 characters,
     none on steps 2 to 5), kept checking as told, and the turn ended at the 10th repeat.
+  - **No idle summary on alt (18 Dec, plan 3l, dropped).** Opus summarizes a 200k+ chat left idle
+    about 54 minutes (`idleCompaction`; 230 of the owner's 329 Opus 5.5 auto-summaries since 18 Nov). Claude
+    Code 2.1.352 never does it for a `customEndpoint` route, even with
+    `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`: measured over 62 idle minutes, on reopening an old chat, and
+    with the undocumented idle variables set low. Do not propose it for alt again unless a new Claude
+    Code release changes this; check with the same probe first.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served
