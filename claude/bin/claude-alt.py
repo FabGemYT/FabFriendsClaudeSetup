@@ -13,7 +13,8 @@ ROUTES
 USES
   claude-alt [MODEL]                           a new chat in this terminal, like `claude`
   claude-alt -r                                pick one of this folder's alt chats and go on with it,
-                                               like `claude -r` (Opus chats are never listed)
+                                               like `claude -r` (Opus chats are never listed); a
+                                               chat named with /rename is listed by that name
   claude-alt -c                                go on with this folder's newest alt chat
   claude-alt server [MODEL] [-- claude args]   the same, spelled out
   claude-alt ask ROUTE "question"              one answer; it can read files, never change them
@@ -1504,7 +1505,10 @@ def lane_env(base_url, token, model, ctx, route):
     return env
 
 
-def lane_args(model, about, provider, mode, phone=False):
+ALT_NAME = "ALT · "   # the start of a new alt chat's name (plan 3j)
+
+
+def lane_args(model, about, provider, mode, phone=False, named=True):
     overlay = {
         # Tool search on: 16 tools go up front and the rest are loaded with ToolSearch when needed.
         # an online store' Higgsfield server alone is 229 tools, about 130k tokens, more than the whole
@@ -1578,8 +1582,10 @@ def lane_args(model, about, provider, mode, phone=False):
     # (only the allow list).
     args = ["--settings", json.dumps(overlay)]
     if mode != "ask":
-        # Alt chats sit beside Opus chats in `claude -r`; the name says which is which (plan 3j).
-        args += ["--name", f"ALT · {model}"]
+        # Alt chats sit beside Opus chats in `claude -r`; the name says which is which (plan 3j). Only a
+        # new chat is named: a reopened one keeps the name it has, so a name the owner gives it stays (plan 3m).
+        if named:
+            args += ["--name", f"{ALT_NAME}{model}"]
         # Both options take several values, so each is followed by another option, never by a prompt.
         args += ["--disallowedTools", "WebSearch",
                  "--mcp-config", json.dumps({"mcpServers": {"exa": {"type": "http", "url": SEARCH_MCP_URL}}})]
@@ -1707,22 +1713,57 @@ def chat_tail(path, size=4 << 20):
     return model, said
 
 
+def chat_title(path, chunk=4 << 20):
+    """The chat's name now: the newest one Claude Code saved (by --name or /rename), "" when it has
+    none. Read from the end backwards, so the usual case costs one small read; a name saved long ago
+    is still found. Claude Code saves a name as a record of its own; a tool's output that mentions one
+    sits inside a string with its quotes escaped, so it never matches."""
+    try:
+        with open(path, "rb") as f:
+            pos, carry = f.seek(0, 2), b""
+            while pos > 0:
+                start = max(0, pos - chunk)
+                f.seek(start)
+                lines = (f.read(pos - start) + carry).split(b"\n")
+                carry = lines.pop(0) if start else b""   # cut by this read: completed by the next one
+                for line in reversed(lines):
+                    if b'"custom-title"' not in line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(r, dict) and r.get("type") == "custom-title":
+                        name = r.get("customTitle")
+                        return " ".join(name.split()) if isinstance(name, str) else ""
+                pos = start
+    except OSError:
+        pass
+    return ""
+
+
 def alt_chats(cwd=None, root=None):
-    """This folder's alt chats, newest first: (session id, last change, the owner's last message). A chat is
-    an alt chat when its last reply came from a model that is not Claude, so Opus chats never appear."""
+    """This folder's alt chats, newest first: (session id, last change, the owner's last message, its name). A
+    chat is an alt chat when its last reply came from a model that is not Claude, so Opus chats never
+    appear (and their records are never read past the end)."""
     folder = project_dir(cwd, root)
     files = sorted(folder.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True) if folder.is_dir() else []
     chats = []
     for f in files:
         model, said = chat_tail(f)
         if model and "claude" not in model.lower() and "anthropic" not in model.lower():
-            chats.append((f.stem, f.stat().st_mtime, said))
+            chats.append((f.stem, f.stat().st_mtime, said, chat_title(f)))
     return chats
 
 
-def chat_line(when, said):
-    words = said if len(said) <= 72 else said[:69].rstrip() + "..."
-    line = f"{dt.datetime.fromtimestamp(when):%d %b %H:%M}  " + (f'"{words}"' if words else "(no message yet)")
+def chat_line(when, said, title=""):
+    """One chat in the list: the name the owner gave it, else the owner's last message (plan 3m)."""
+    stamp = f"{dt.datetime.fromtimestamp(when):%d %b %H:%M}"
+    if title and not title.startswith(ALT_NAME):   # the launcher's own name is the same on every alt chat
+        line = f"{title if len(title) <= 72 else title[:69].rstrip() + '...'} · {stamp}"
+    else:
+        words = said if len(said) <= 72 else said[:69].rstrip() + "..."
+        line = f"{stamp}  " + (f'"{words}"' if words else "(no message yet)")
     enc = getattr(sys.stdout, "encoding", None) or "utf-8"   # an emoji must not stop a pipe that is not UTF-8
     return line.encode(enc, "replace").decode(enc)
 
@@ -1743,8 +1784,8 @@ def pick_chat(ns):
         return ["--resume", chats[0][0]]
     shown = chats[:15]
     say("your alt chats in this folder, newest first:")
-    for i, (_, when, said) in enumerate(shown, 1):
-        print(f"  {i:>2}. {chat_line(when, said)}")
+    for i, (_, when, said, title) in enumerate(shown, 1):
+        print(f"  {i:>2}. {chat_line(when, said, title)}")
     try:
         pick = input("Which one? Type its number (Enter alone starts nothing): ").strip()
     except EOFError:
@@ -1773,7 +1814,7 @@ def cmd_drive(ns, passthrough):
             plain_line_endings(TELEGRAM_ENV)
             relay.phone = phone_note
         argv = [resolve_claude()] + lane_args(alias, spec["about"], "your Runpod GPU server", "drive",
-                                              phone=phone) + chat + passthrough
+                                              phone=phone, named=not chat) + chat + passthrough
         if phone:
             say("phone: message your Telegram bot to talk to this session. Only one claude-alt session "
                 "holds the bot at a time.")

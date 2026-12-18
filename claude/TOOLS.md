@@ -1100,9 +1100,11 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     record). *The same chat again:* `claude-alt -r` lists this folder's alt chats (a chat counts as
     alt when its last reply came from a non-Claude model, read from the end of its record, so a
     2 GB record costs one small read) and resumes the one the owner picks; `claude-alt -c` takes the
-    newest; plain `claude-alt` is a new chat, like `claude`. Every lane session is named
-    `ALT · <model>` (prompt box, `/resume` list, window title). Never open an alt chat with plain
-    `claude -r`: the whole chat would go to Anthropic. *Idle:* the owner's laptop never sleeps by itself
+    newest; plain `claude-alt` is a new chat, like `claude`. Every new lane session is named
+    `ALT · <model>` (prompt box, `/resume` list, window title); a reopened chat keeps the name it
+    has, so a name the owner gives it with `/rename` stays, and `claude-alt -r` lists a chat by that name
+    (plan 3m; before 19 Dec every open renamed it `ALT · <model>` again). Never open an alt chat with
+    plain `claude -r`: the whole chat would go to Anthropic. *Idle:* the owner's laptop never sleeps by itself
     and Claude Code holds it awake while it works, so an open window used to bill all night. Now
     the machine is deleted after 30 minutes with no model call (`CLAUDE_ALT_IDLE_MIN`; 0 turns it
     off), the window and chat stay, and the next model call rents a new machine with the same key

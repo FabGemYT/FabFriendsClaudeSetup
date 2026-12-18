@@ -927,6 +927,10 @@ def test_lane_args_carry_every_safeguard():
                                        "every five minutes")),
               f"{name}: told to work the way Opus does: few large steps, no record digging, deliver, keep the owner posted")
     check("--name" not in ask and "Work the way Claude Opus does" not in an, "ask stays as it was")
+    reopened = CA.lane_args("qwen38", "x", "y", "drive", named=False)
+    check("--name" not in reopened and reopened[reopened.index("--append-system-prompt") + 1]
+          == drive[drive.index("--append-system-prompt") + 1],
+          "plan 3m: a reopened chat is not renamed, and nothing else changes")
     check("Progress lines during long work go to the phone the same way" in pn, "on the phone, progress goes by the reply tool")
 
 
@@ -2311,6 +2315,62 @@ def test_resume_lists_only_alt_chats_and_a_cancelled_pick_starts_nothing():
     check(FAKE.created == [] and FAKE.catalog_queries == [], "a cancelled pick rents nothing and asks Runpod nothing")
 
 
+def test_an_alt_chat_is_listed_by_the_name_he_gave_it():
+    """Plan 3m: the name the owner gives an alt chat (/rename) is how `claude-alt -r` lists it."""
+    root, here = TMP / "cfg-names" / "projects", TMP / "named app"
+    here.mkdir(exist_ok=True)
+    folder = CA.project_dir(here, root)
+    now = time.time()
+    name = lambda n: {"type": "custom-title", "customTitle": n, "sessionId": "s"}  # noqa: E731
+    reply = {"type": "assistant", "message": {"model": "qwen4", "content": [{"type": "text", "text": "ok"}]}}
+
+    def add(f, when, *rows):
+        with open(f, "a", encoding="utf-8") as fh:
+            fh.write("".join(json.dumps(r) + "\n" for r in rows))
+        os.utime(f, (when, when))
+
+    renamed = chat_record(folder, "alt-renamed", "qwen4", "build the shop", now - 100)
+    mention = {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t",
+               "content": json.dumps(name("Not a name")) + "\n" + json.dumps(name("Nor this"))}]}}
+    nested = {"type": "attachment", "attachment": name("Nested name")}   # a name inside another record
+    add(renamed, now - 100, name("ALT · qwen4"), name("Shop  chat\n"), mention, nested, reply)
+    old = chat_record(folder, "alt-old-name", "qwen4", "older words", now - 200)
+    add(old, now - 200, name("Old name"), *[{"type": "progress", "pad": "x" * 1000}] * 5000, reply)
+    default = chat_record(folder, "alt-default", "qwen4", "default words", now - 300)
+    add(default, now - 300, name("ALT · qwen4"), reply)
+    chat_record(folder, "alt-plain", "qwen4", "plain words", now - 400)
+    opus = chat_record(folder, "opus-named", "claude-opus-5-5", "an opus plan", now - 50)
+    add(opus, now - 50, name("Opus chat"))
+    check(old.stat().st_size > 5_000_000, "one name sits further back than one read from the end")
+    check(CA.chat_title(renamed) == "Shop chat", f"the newest name, spaces tidied, never one a tool printed: "
+                                                 f"{CA.chat_title(renamed)!r}")
+    check(all(CA.chat_title(renamed, chunk=k) == "Shop chat" for k in (1, 2, 3, 7, 64)),
+          "the same name whatever size the reads are cut into")
+    check(CA.chat_title(old) == "Old name" and CA.chat_title(old, chunk=1 << 20) == "Old name",
+          "a name saved long ago is still found")
+    check(CA.chat_title(folder / "alt-plain.jsonl") == "" and CA.chat_title(folder / "missing.jsonl") == "",
+          "no name, or no record: nothing")
+    chats = {c[0]: c for c in CA.alt_chats(here, root)}
+    check(sorted(chats) == ["alt-default", "alt-old-name", "alt-plain", "alt-renamed"]
+          and chats["alt-renamed"][3] == "Shop chat" and chats["alt-old-name"][3] == "Old name"
+          and chats["alt-default"][3] == "ALT · qwen4" and chats["alt-plain"][3] == "",
+          f"each alt chat with its name; a named Opus chat is still never listed: {chats}")
+    stamp = f"{CA.dt.datetime.fromtimestamp(now):%d %b %H:%M}"
+    check(CA.chat_line(now, "build the shop", "Shop chat") == f"Shop chat · {stamp}", "the owner's name, then the time")
+    check(CA.chat_line(now, "default words", "ALT · qwen4") == f'{stamp}  "default words"'
+          and CA.chat_line(now, "", "") == f"{stamp}  (no message yet)" and CA.chat_line(now, "w") == f'{stamp}  "w"',
+          "the launcher's own name, or none: listed by the owner's last words, as before")
+    long = CA.chat_line(now, "", "n" * 100)
+    check(long.startswith("n" * 69 + "... · ") and len(long) < 100, f"a long name is cut: {long}")
+    r = run_alt("-r", cwd=here, input_text="\n", extra_env={"CLAUDE_CONFIG_DIR": str(TMP / "cfg-names")})
+    out = r.stdout + r.stderr
+    check(r.returncode == 0 and " 1. Shop chat · " in out and " 2. Old name · " in out and '"default words"' in out
+          and '"plain words"' in out and "Not a name" not in out and "Nested name" not in out and "Opus chat" not in out
+          and "nothing started." in out,
+          f"the real list shows the owner's names first, the owner's words for the rest: {out[-700:]}")
+    check(FAKE.created == [], "listing rents nothing")
+
+
 def test_cli_accepts_resume_and_continue_like_claude():
     seen = []
     real = CA.cmd_drive
@@ -2490,11 +2550,25 @@ def test_continue_goes_on_with_the_same_chat_on_a_new_server():
         check(r2.returncode == 0 and "going on with your latest alt chat here" in out and len(FAKE.created) == 2
               and main[-1]["pod"] == "pod2" and "plum-77" in main[-1]["convo"],
               f"-c resumed that chat on a new machine, with what came before: {out[-600:]}")
-        record = (folder / f"{chats[0][0]}.jsonl").read_text(encoding="utf-8")
-        check("ALT · qwen4" in record, "the chat carries its ALT name")
+        path = folder / f"{chats[0][0]}.jsonl"
+        record = path.read_text(encoding="utf-8")
+        check("ALT · qwen4" in record and CA.chat_title(path) == "ALT · qwen4", "the chat carries its ALT name")
+        # Plan 3m: the owner names it (Claude Code's own --name saves the same record as /rename), then reopens it.
+        r3 = run_alt("server", "--no-phone", "-c", "--", "--name", "Shop chat", "-p", "answer ok", cwd=repo)
+        check(r3.returncode == 0 and CA.chat_title(path) == "Shop chat",
+              f"the owner named the chat: {CA.chat_title(path)!r} {(r3.stdout + r3.stderr)[-300:]}")
+        r4 = run_alt("server", "--no-phone", "-c", "--", "-p", "answer ok again", cwd=repo)
+        record = path.read_text(encoding="utf-8")
+        check(r4.returncode == 0 and CA.chat_title(path) == "Shop chat"
+              and record.rfind("ALT · qwen4") < record.rfind("Shop chat")
+              and "going on with your latest alt chat here: Shop chat · " in r4.stdout + r4.stderr,
+              f"reopened by claude-alt, it keeps the owner's name: {CA.chat_title(path)!r} {(r4.stdout + r4.stderr)[-300:]}")
+        listed = run_alt("-r", cwd=repo, input_text="\n")
+        check(" 1. Shop chat · " in listed.stdout and "nothing started." in listed.stdout + listed.stderr,
+              f"claude-alt -r lists it by the owner's name: {listed.stdout[-300:]}")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
-    check(FAKE.pods == {}, "both machines deleted")
+    check(FAKE.pods == {}, "every machine deleted")
 
 
 def relay_call(relay, msgs, stream=False):
@@ -2615,6 +2689,7 @@ if __name__ == "__main__":
                test_studio_stuck_gpu_is_replaced,
                test_studio_album_arrives_through_the_poller,
                test_resume_lists_only_alt_chats_and_a_cancelled_pick_starts_nothing,
+               test_an_alt_chat_is_listed_by_the_name_he_gave_it,
                test_cli_accepts_resume_and_continue_like_claude, test_idle_server_is_deleted_and_the_next_call_wakes_one,
                test_driven_session_sleeps_when_idle_and_wakes_for_the_same_chat,
                test_continue_goes_on_with_the_same_chat_on_a_new_server,
