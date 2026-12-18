@@ -6,11 +6,15 @@ changes. The plan and its reasons are in ~/.claude/hq/CLAUDE_ALT_PLAN.md.
 
 ROUTES
   server [MODEL]   your own GPU server on Runpod, running a Hugging Face model with llama.cpp.
-                   Created when you start, deleted when you finish, and it stops itself if this
-                   launcher dies (Runpod's stop timer, pushed forward while you work).
+                   Created when you start, deleted when you finish and after 30 idle minutes
+                   (your next message starts a new one for the same chat), and it stops itself if
+                   this launcher dies (Runpod's stop timer, pushed forward while you work).
 
 USES
-  claude-alt [MODEL]                           a full session in this terminal, like `claude`
+  claude-alt [MODEL]                           a new chat in this terminal, like `claude`
+  claude-alt -r                                pick one of this folder's alt chats and go on with it,
+                                               like `claude -r` (Opus chats are never listed)
+  claude-alt -c                                go on with this folder's newest alt chat
   claude-alt server [MODEL] [-- claude args]   the same, spelled out
   claude-alt ask ROUTE "question"              one answer; it can read files, never change them
   claude-alt delegate ROUTE "task"             works on a new git worktree, commits, never pushes
@@ -90,6 +94,12 @@ RENEW_SEC = int(os.environ.get("CLAUDE_ALT_RENEW_SEC", "240"))       # renew eve
 READY_TIMEOUT_SEC = int(os.environ.get("CLAUDE_ALT_READY_TIMEOUT", "1200"))
 POLL_SEC = float(os.environ.get("CLAUDE_ALT_POLL_SEC", "5"))
 DEFAULT_MAX_PRICE = 1.50   # $/hour; anything dearer needs --max-price, so a busy market never surprises you
+# A driven session's machine is deleted after this many minutes without a model call; the next
+# call rents a new one for the same chat (plan 3j). A start that failed is not tried again for
+# WAKE_RETRY_SEC, so Claude Code's own retries cannot rent machine after machine.
+IDLE_MIN = float(os.environ.get("CLAUDE_ALT_IDLE_MIN", "30"))
+WAKE_RETRY_SEC = float(os.environ.get("CLAUDE_ALT_WAKE_RETRY_SEC", "120"))
+TELEGRAM_API = os.environ.get("CLAUDE_ALT_TELEGRAM_API", "https://api.telegram.org")
 
 # Server models. ctx is the context the server allocates; VRAM sums: weights + KV cache (q8_0) + ~2 GB.
 # Qwen 3.8 27B has 16 full-attention layers of 64 (the rest are linear), so its KV cache is small:
@@ -535,6 +545,23 @@ class Server:
         self._lease = None
         self.reused = False
         self.vision = None        # True/False once the server said whether it sees pictures
+        self.machine_minutes = 0.0   # machine minutes this launch, deleted machines included
+        self.lease_until = 0.0    # when the current machine's lease runs out
+        # Driven sessions (plan 3j): the machine is deleted after idle_sec without a model call and a
+        # new one is rented by the next call (ensure). The lock keeps a start, an idle stop and a
+        # call's beginning apart; quiet sends progress to the log while Claude Code owns the terminal.
+        self.idle_sec = 0
+        self.lock = threading.Lock()
+        self.busy = 0
+        self.last_used = time.time()
+        self.wake_problem = None  # (time, why) of the last start that failed during a session
+        self.quiet = False
+
+    def _say(self, msg):
+        if self.quiet:
+            log("say", msg=msg)
+        else:
+            say(msg)
 
     # -- lifecycle
     def start(self):
@@ -545,15 +572,22 @@ class Server:
             self.reused = True
             say(f"using the {self.alias} server another claude-alt session already has running.")
             return
+        problem = self._launch()
+        if problem:
+            self.stop()
+            sys.exit(problem)
+
+    def _launch(self):
+        """Rent machines until one is ready: None when one is, else why not, with nothing left running."""
         affordable, everything = pick_gpus(self.rp, self.spec["min_vram"], self.max_price, self.spec.get("places"),
                                            self.spec.get("min_cuda"), self.spec.get("prefer", ()))
         if not affordable:
             if everything:
                 cheapest = everything[0]
-                sys.exit(f"claude-alt: the cheapest card free right now is {cheapest['name']} at "
-                         f"${cheapest['price']:.2f}/hour, over your ${self.max_price:.2f} limit. Nothing was started. "
-                         f"Run again with --max-price {cheapest['price']:.2f} to accept it.")
-            sys.exit("claude-alt: Runpod has no suitable GPU free right now. Nothing was started; try again in a few minutes.")
+                return (f"claude-alt: the cheapest card free right now is {cheapest['name']} at "
+                        f"${cheapest['price']:.2f}/hour, over your ${self.max_price:.2f} limit. Nothing was started. "
+                        f"Run again with --max-price {cheapest['price']:.2f} to accept it.")
+            return "claude-alt: Runpod has no suitable GPU free right now. Nothing was started; try again in a few minutes."
         deadline = time.time() + (self.spec.get("ready_sec") or READY_TIMEOUT_SEC)   # the studio's video: 25 min
         last_error, machines = None, 0
         for gpu in affordable[:8]:
@@ -572,49 +606,49 @@ class Server:
             self.url = PROXY_URL.format(pod=self.pod_id, port=self.spec.get("port", PORT))
             self.started = time.time()
             self.first_started = self.first_started or self.started
+            self.lease_until = self.started + LEASE_MIN * 60
             self._write_state()
             log("pod_created", pod=self.pod_id, gpu=gpu["name"], cloud=gpu["cloud"], price=self.price, model=self.spec["hf"])
-            say(f"server starting on {gpu['name']} ({gpu['cloud'].lower()} cloud) at ${self.price:.2f}/hour; "
-                f"it stops itself {LEASE_MIN} min after this launcher stops renewing it.")
+            self._say(f"server starting on {gpu['name']} ({gpu['cloud'].lower()} cloud) at ${self.price:.2f}/hour; "
+                      f"it stops itself {LEASE_MIN} min after this launcher stops renewing it.")
             if self._lease is None:
                 self._lease = threading.Thread(target=self._renew_loop, daemon=True)
                 self._lease.start()
             result = self._wait_ready(deadline)
             if result == "ready":
-                return
+                return None
             if result == "gone":
                 record_failed_gpu(gpu)
             self._delete_current(quiet=True)
             if result == "timeout":
                 break
-            say("  that machine failed while starting (its GPU or host); deleted it, trying another card.")
-        self.stop()
-        sys.exit("claude-alt: no server could be made ready this time. Everything started has been deleted; "
-                 f"nothing is running.{' Last answer from Runpod: ' + last_error if last_error and not machines else ''}")
+            self._say("  that machine failed while starting (its GPU or host); deleted it, trying another card.")
+        return ("claude-alt: no server could be made ready this time. Everything started has been deleted; "
+                f"nothing is running.{' Last answer from Runpod: ' + last_error if last_error and not machines else ''}")
 
     def make_pod_body(self, gpu):
         """The machine's start settings for this card. The studio's servers bring their own."""
         return pod_body(self.alias, self.spec, gpu, self.key)
 
     def _wait_ready(self, deadline):
-        say(f"loading {self.spec['about']}. A new machine downloads the model first; this takes a few minutes.")
+        self._say(f"loading {self.spec['about']}. A new machine downloads the model first; this takes a few minutes.")
         last, uptime, resets = "", None, 0
         while time.time() < deadline:
             state, up = self._health()
             if state == "ready":
                 mins = (time.time() - self.started) / 60
-                say(f"server ready after {mins:.1f} min.")
+                self._say(f"server ready after {mins:.1f} min.")
                 log("pod_ready", pod=self.pod_id, minutes=round(mins, 1))
                 if self.spec.get("lora_url"):
                     on = self.lora_status()
                     if on is not None:
-                        say("  repair add-on: on." if on else
-                            "  repair add-on: off (it did not download; the model works without it).")
+                        self._say("  repair add-on: on." if on else
+                                  "  repair add-on: off (it did not download; the model works without it).")
                         log("lora_status", pod=self.pod_id, on=on)
                 self.vision = self.vision_status() if self.spec.get("mmproj_url") else False
                 if self.spec.get("mmproj_url") and self.vision is not None:
-                    say("  vision: on." if self.vision else
-                        "  vision: off (pictures reach the model as a short note instead).")
+                    self._say("  vision: on." if self.vision else
+                              "  vision: off (pictures reach the model as a short note instead).")
                     log("vision_status", pod=self.pod_id, on=self.vision)
                 return "ready"
             if up is not None and uptime is not None and up < uptime:
@@ -623,16 +657,16 @@ class Server:
             if resets >= 2:
                 state = "gone"
             if state != last:
-                say({"starting": "  the machine is starting...",
-                     "downloading": "  downloading the model from Hugging Face...",
-                     "loading": "  loading the model into the GPU...",
-                     "gone": "  the server stopped unexpectedly."}.get(state, f"  waiting ({state})..."))
+                self._say({"starting": "  the machine is starting...",
+                           "downloading": "  downloading the model from Hugging Face...",
+                           "loading": "  loading the model into the GPU...",
+                           "gone": "  the server stopped unexpectedly."}.get(state, f"  waiting ({state})..."))
                 last = state
             if state == "gone":
                 log("pod_failed", pod=self.pod_id, resets=resets)
                 return "gone"
             time.sleep(POLL_SEC)
-        say("  the server did not become ready in time.")
+        self._say("  the server did not become ready in time.")
         return "timeout"
 
     def lora_status(self):
@@ -687,11 +721,80 @@ class Server:
             pod_id = self.pod_id
             if not pod_id or self.reused:
                 continue
+            if self.idle_sec and self._idle_check(pod_id):
+                continue
             try:
                 self.rp.renew(pod_id)
+                if self.pod_id == pod_id:
+                    self.lease_until = time.time() + LEASE_MIN * 60
                 log("lease_renewed", pod=pod_id)
             except RuntimeError as e:
                 log("lease_failed", pod=pod_id, error=str(e)[:200])
+
+    # -- a driven session's machine, there when a model call needs it (plan 3j)
+    def _idle_check(self, pod_id):
+        """Delete the machine when no model call has run for idle_sec, or when it stopped by itself
+        (its lease ran out while the laptop slept, or its host failed). True if it was deleted. A
+        start in progress holds the lock and is left alone, so its lease keeps being renewed."""
+        if not self.lock.acquire(blocking=False):
+            return False
+        try:
+            if self.pod_id != pod_id:
+                return False
+            idle = time.time() - self.last_used
+            if not self.busy and idle >= self.idle_sec:
+                log("idle_off", pod=pod_id, idle_min=round(idle / 60, 1))
+                self._delete_current()
+                return True
+            if not self._running():
+                log("server_gone", pod=pod_id)
+                self._delete_current()
+                return True
+            return False
+        finally:
+            self.lock.release()
+
+    def _running(self):
+        try:
+            pod = self.rp.pod(self.pod_id)
+        except RuntimeError:
+            return True     # Runpod's API hiccuped: let the machine's own answer decide
+        return bool(pod) and pod.get("status") not in ("TERMINATED", "EXITED", "ERROR")
+
+    def ensure(self, notify=None):
+        """Before a model call: the server's address, after renting a new machine when the last one
+        was deleted for idleness or stopped by itself. (url, None), or (None, why) when none would
+        start. notify(None) is called before a start and notify(why) after a failed one."""
+        with self.lock:
+            if self.pod_id and time.time() > self.lease_until - 60 and not self._running():
+                log("server_gone", pod=self.pod_id)
+                self._delete_current()
+            if not self.pod_id:
+                if self.wake_problem and time.time() - self.wake_problem[0] < WAKE_RETRY_SEC:
+                    return None, self.wake_problem[1]
+                log("wake", idle_min=round((time.time() - self.last_used) / 60, 1))
+                if notify:
+                    notify(None)
+                try:
+                    problem = self._launch()
+                except (RuntimeError, OSError) as e:   # Runpod's API itself failed
+                    self._delete_current()
+                    problem = f"claude-alt: Runpod did not answer ({str(e)[:200]}). Nothing is running; try again in a few minutes."
+                if problem:
+                    self.wake_problem = (time.time(), problem)
+                    log("wake_failed", why=problem[:300])
+                    if notify:
+                        notify(problem)
+                    return None, problem
+                self.wake_problem = None
+            self.busy += 1
+            self.last_used = time.time()
+            return self.url, None
+
+    def done(self):
+        with self.lock:
+            self.busy = max(0, self.busy - 1)
+            self.last_used = time.time()
 
     def _delete_current(self, quiet=False):
         """Delete the current pod, confirm it, and add its cost to this launch's total."""
@@ -708,11 +811,12 @@ class Server:
                 log("delete_failed", pod=pod_id, attempt=attempt, error=str(e)[:200])
             time.sleep(2)
         else:
-            say(f"WARNING: could not confirm server {pod_id} was deleted. Run `claude-alt server-stop`. "
-                f"It stops itself within {LEASE_MIN} minutes either way.")
+            self._say(f"WARNING: could not confirm server {pod_id} was deleted. Run `claude-alt server-stop`. "
+                      f"It stops itself within {LEASE_MIN} minutes either way.")
         mins = (time.time() - (self.started or time.time())) / 60
         cost = self.price * mins / 60
         self.spent += cost
+        self.machine_minutes += mins
         log("pod_deleted", pod=pod_id, minutes=round(mins, 1), cost=round(cost, 3))
         try:
             (STATE / "servers" / f"{pod_id}.json").unlink()
@@ -727,8 +831,8 @@ class Server:
         had_any = self.first_started is not None
         self._delete_current()
         if had_any:
-            mins = (time.time() - self.first_started) / 60
-            say(f"server deleted. This launch: {mins:.0f} min, about ${self.spent:.2f}.")
+            # Machine minutes, not wall time: a driven session's machine is off while it is idle.
+            self._say(f"server deleted. This launch: {self.machine_minutes:.0f} min, about ${self.spent:.2f}.")
             self.first_started = None
 
     def _write_state(self):
@@ -778,6 +882,68 @@ def _blocks(content):
     if isinstance(content, str):
         return [{"type": "text", "text": content}] if content else []
     return [b for b in (content or []) if isinstance(b, dict)]
+
+
+def send_error(h, code, etype, message):
+    """An error answer in the Messages API's shape, which Claude Code shows (and retries if 5xx)."""
+    msg = json.dumps({"type": "error", "error": {"type": etype, "message": message}}).encode()
+    try:
+        h.send_response(code)
+        h.send_header("content-type", "application/json")
+        h.send_header("Content-Length", str(len(msg)))
+        h.end_headers()
+        h.wfile.write(msg)
+    except OSError:
+        pass
+
+
+TELEGRAM_CHAT = re.compile(r'<channel source="plugin:telegram[^"]*" chat_id="(-?\d+)"')
+
+
+def phone_chat(body):
+    """The Telegram chat a model call answers: set when the newest user message came from the owner's phone."""
+    for m in reversed((body or {}).get("messages") or []):
+        if isinstance(m, dict) and m.get("role") == "user":
+            for b in _blocks(m.get("content")):
+                hit = TELEGRAM_CHAT.search(b.get("text") or "") if b.get("type") == "text" else None
+                if hit:
+                    return hit.group(1)
+            return None
+    return None
+
+
+def telegram_send(chat, text):
+    """One line to the owner's phone from the launcher itself, with the phone bot's own token."""
+    token = None
+    try:
+        for line in TELEGRAM_ENV.read_text(encoding="utf-8").splitlines():
+            if line.startswith("TELEGRAM_BOT_TOKEN="):
+                token = line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    if not token:
+        return False
+    req = urllib.request.Request(f"{TELEGRAM_API}/bot{token}/sendMessage",
+                                 data=json.dumps({"chat_id": chat, "text": text}).encode(),
+                                 headers={"Content-Type": "application/json", "User-Agent": "claude-alt"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as e:
+        log("phone_note_failed", error=str(e)[:200])
+        return False
+
+
+def phone_note(chat, why, size):
+    """A start after an idle stop takes minutes, and a silent phone looks broken: say so (plan 3j).
+    The wait is about a minute for the machine plus the chat read again (~4 bytes a token, ~2,500
+    tokens a second on an A40)."""
+    if why is None:
+        mins = max(2, round(1 + size / 4 / 2500 / 60))
+        text = f"⏳ Waking up the alt server (it was off while idle). Your reply comes in about {mins} minutes."
+    else:
+        text = "❌ The alt server could not start. " + why.replace("claude-alt: ", "", 1)
+    telegram_send(chat, text)
 
 
 def fold_system_messages(body):
@@ -1037,11 +1203,13 @@ class Relay:
     every answer back unchanged, except that /v1/messages bodies go through adapt_request(), a
     "JSON schema error" answer leaves out the tool it names and sends again, and an "image input is
     not supported" answer turns pictures into a note for the rest of the session and sends again
-    (at most twice in all), so one picture can never end a session."""
+    (at most twice in all), so one picture can never end a session. In a driven session the server's
+    machine is off while idle, and the next model call wakes it first (Server.ensure, plan 3j)."""
 
-    def __init__(self, upstream, images=True):
-        u = urllib.parse.urlsplit(upstream.rstrip("/"))
-        self.scheme, self.netloc, self.prefix = u.scheme, u.netloc, u.path.rstrip("/")
+    def __init__(self, upstream, images=True, server=None):
+        self.upstream = upstream.rstrip("/")
+        self.server = server      # a driven session's Server; None: always the upstream above
+        self.phone = None         # phone(chat, why, size): a line to the owner's phone about a start
         self.dropped = set()
         self.images = images      # False: the server cannot see, so pictures go as a note
         relay = self
@@ -1065,6 +1233,33 @@ class Relay:
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def forward(self, h, data):
+        srv = self.server
+        if srv is None:
+            return self._send(h, data, self.upstream)
+        if not (h.command == "POST" and h.path.split("?")[0] == "/v1/messages"):
+            if not srv.pod_id:   # off while idle: a token count or the like never wakes it
+                return send_error(h, 404, "not_found_error", "claude-alt: the model server is off while idle.")
+            return self._send(h, data, srv.url)
+        url, problem = srv.ensure((lambda why: self.tell_phone(data, why)) if self.phone else None)
+        if problem:
+            return send_error(h, 503, "api_error", problem)
+        try:
+            return self._send(h, data, url)
+        finally:
+            srv.done()
+
+    def tell_phone(self, data, why):
+        """When the call that wakes the server answers a message from the owner's phone, tell the phone."""
+        try:
+            chat = phone_chat(json.loads(data))
+        except (ValueError, TypeError):
+            return
+        if chat:
+            self.phone(chat, why, len(data))
+
+    def _send(self, h, data, base):
+        u = urllib.parse.urlsplit(base)
+        scheme, netloc, prefix = u.scheme, u.netloc, u.path.rstrip("/")
         body = None
         if data and h.path.split("?")[0].startswith("/v1/messages"):
             try:
@@ -1080,9 +1275,9 @@ class Relay:
                 data = json.dumps(adapt_request(body, self.dropped, self.images)).encode()
             if data is not None:
                 headers["Content-Length"] = str(len(data))
-            conn = (http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection)(self.netloc, timeout=900)
+            conn = (http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection)(netloc, timeout=900)
             try:
-                conn.request(h.command, self.prefix + h.path, body=data, headers=headers)
+                conn.request(h.command, prefix + h.path, body=data, headers=headers)
                 resp = conn.getresponse()
                 stream = "text/event-stream" in (resp.getheader("content-type") or "")
                 payload = None if stream else resp.read()
@@ -1197,6 +1392,20 @@ def lane_args(model, about, provider, mode, phone=False):
     if mode != "ask":
         notice += (f" To search the web, first load the search tool with ToolSearch (query \"select:{SEARCH_TOOL}\"), "
                    "then call it; read a page with WebFetch. The built-in WebSearch is not available here.")
+        # Plan 3j (18 Dec): the owner's first plan request took 46 minutes and 315 steps, one small command at
+        # a time, against about 11 minutes for Opus: whole-project greps, a 1.8 GB session record read
+        # over and over, a detail chased for half an hour, and no word to the owner in between.
+        notice += (" Work the way Claude Opus does, in few and large steps. Put independent reads, searches and "
+                   "commands into one response as several tool calls, and when you need many small facts, write one "
+                   "short script that prints them all instead of running a command for each. Search with the Grep "
+                   "and Glob tools, which skip dependency and build folders; never run grep -r or find over a whole "
+                   "project or drive. Do not dig through Claude Code's session records (.jsonl files under "
+                   "~/.claude/projects) for context: they can be gigabytes, and the project's memory files, docs "
+                   "and git history hold what matters. When the user asks you to read or research everything, read "
+                   "what the task depends on, then deliver: for a plan, write it as soon as you have the facts it "
+                   "needs and list what is still open as questions for the user instead of digging for it; on a "
+                   "follow-up, build on what you already read. During long work keep the user posted: about every "
+                   "five minutes, one short line on what you found and what comes next.")
     # The owner's ask (15 Dec): replies laid out like Opus's, never cut shorter.
     notice += (" Lay out every answer so it is easy to read and navigate: a short title for each part, short "
                "paragraphs, bulleted or numbered lists, and tables where they help. That is about layout, not "
@@ -1217,13 +1426,16 @@ def lane_args(model, about, provider, mode, phone=False):
                    "line of ═ between parts and blank lines around it; • for bullets and 1. 2. 3. for steps; one "
                    "fitting emoji at the start of an item where it helps the eye (✅ done, ⚠️ risk, 📌 open, "
                    "📝 decision); and the questions for the user last, as a numbered list. Give the same content "
-                   "and depth as in the terminal.")
+                   "and depth as in the terminal. Progress lines during long work go to the phone the same way, "
+                   "with the reply tool.")
     # Driven sessions run commands without asking (The owner's choice, 17 Dec: the owner was answering yes to every
     # prompt anyway); the owner's deny rules and PreToolUse hooks still apply in that mode (docs:
     # permission-modes, hooks-guide). Headless uses stay in Manual with --permission-prompts none
     # (only the allow list).
     args = ["--settings", json.dumps(overlay)]
     if mode != "ask":
+        # Alt chats sit beside Opus chats in `claude -r`; the name says which is which (plan 3j).
+        args += ["--name", f"ALT · {model}"]
         # Both options take several values, so each is followed by another option, never by a prompt.
         args += ["--disallowedTools", "WebSearch",
                  "--mcp-config", json.dumps({"mcpServers": {"exa": {"type": "http", "url": SEARCH_MCP_URL}}})]
@@ -1294,26 +1506,140 @@ def open_route(route, model_name, max_price, allow_reuse=False):
     return server, spec, alias
 
 
+# --------------------------------------------------------------------------- the same chat again (plan 3j)
+
+def project_dir(cwd=None, root=None):
+    """Where Claude Code keeps a folder's chats: its own config folder (CLAUDE_CONFIG_DIR, else
+    ~/.claude), then the folder's path with each character that is not a letter or a digit as "-"
+    (D:\\Work\\my-app is projects/D--Work-my-app)."""
+    root = root or Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    name = re.sub(r"[^A-Za-z0-9]", "-", str(cwd or Path.cwd()))
+    if (root / name).is_dir() or not root.is_dir():
+        return root / name
+    return next((d for d in root.iterdir() if d.name.lower() == name.lower()), root / name)
+
+
+def his_words(content, phone_only=False):
+    """What the owner wrote in a user entry, from the terminal or the owner's phone; "" for tool results and notes.
+    Claude Code files phone messages as notes (isMeta), so for a note only a phone message counts."""
+    for b in _blocks(content):
+        text = b.get("text") or "" if b.get("type") == "text" else ""
+        hit = re.search(r"<channel\b[^>]*>(.*?)</channel>", text, re.S)
+        if hit:
+            text = hit.group(1)
+        elif phone_only or text.lstrip().startswith("<"):
+            continue
+        text = " ".join(text.split())
+        if text:
+            return text
+    return ""
+
+
+def chat_tail(path, size=4 << 20):
+    """(model of the last reply, the owner's last message), read from the end of a chat record only, so a
+    2 GB Opus record costs one small read."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - size))
+            lines = f.read().splitlines()
+    except OSError:
+        return None, ""
+    model, said = None, ""
+    for line in reversed(lines):
+        if model and said:
+            break
+        if b'"assistant"' not in line and b'"user"' not in line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue    # the first line of the slice may be cut
+        msg = r.get("message") or {}
+        if r.get("type") == "assistant" and not model and msg.get("model") not in (None, "<synthetic>"):
+            model = msg["model"]
+        elif r.get("type") == "user" and not said and not r.get("isCompactSummary"):
+            said = his_words(msg.get("content"), phone_only=bool(r.get("isMeta")))
+    return model, said
+
+
+def alt_chats(cwd=None, root=None):
+    """This folder's alt chats, newest first: (session id, last change, the owner's last message). A chat is
+    an alt chat when its last reply came from a model that is not Claude, so Opus chats never appear."""
+    folder = project_dir(cwd, root)
+    files = sorted(folder.glob("*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True) if folder.is_dir() else []
+    chats = []
+    for f in files:
+        model, said = chat_tail(f)
+        if model and "claude" not in model.lower() and "anthropic" not in model.lower():
+            chats.append((f.stem, f.stat().st_mtime, said))
+    return chats
+
+
+def chat_line(when, said):
+    words = said if len(said) <= 72 else said[:69].rstrip() + "..."
+    line = f"{dt.datetime.fromtimestamp(when):%d %b %H:%M}  " + (f'"{words}"' if words else "(no message yet)")
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"   # an emoji must not stop a pipe that is not UTF-8
+    return line.encode(enc, "replace").decode(enc)
+
+
+def pick_chat(ns):
+    """Claude Code arguments for the chat the owner asked for: [] for a new one, ["--resume", id] to go on
+    with one, None when the owner cancelled a pick (then nothing starts and nothing is billed)."""
+    if isinstance(ns.resume, str):
+        return ["--resume", ns.resume]
+    if not (ns.cont or ns.resume):
+        return []
+    chats = alt_chats()
+    if not chats:
+        say("no alt chat in this folder yet; starting a new one.")
+        return []
+    if ns.cont:
+        say(f"going on with your latest alt chat here: {chat_line(*chats[0][1:])}")
+        return ["--resume", chats[0][0]]
+    shown = chats[:15]
+    say("your alt chats in this folder, newest first:")
+    for i, (_, when, said) in enumerate(shown, 1):
+        print(f"  {i:>2}. {chat_line(when, said)}")
+    try:
+        pick = input("Which one? Type its number (Enter alone starts nothing): ").strip()
+    except EOFError:
+        pick = ""
+    if not pick.isdigit() or not 1 <= int(pick) <= len(shown):
+        return None
+    return ["--resume", shown[int(pick) - 1][0]]
+
+
 def cmd_drive(ns, passthrough):
+    chat = pick_chat(ns)
+    if chat is None:
+        say("nothing started.")
+        return 0
     before = saved_model()
     server, spec, alias = open_route("server", ns.model, ns.max_price)
     keep = relay = None
     try:
         server.start()
         keep = guard_console_close(server)
-        relay = Relay(server.url, images=server.vision is not False)
+        server.idle_sec = IDLE_MIN * 60
+        relay = Relay(server.url, images=server.vision is not False, server=server)
         env = lane_env(relay.url, server.key, alias, spec["ctx"], "server")
         phone = TELEGRAM_ENV.exists() and not ns.no_phone
         if phone:
             plain_line_endings(TELEGRAM_ENV)
+            relay.phone = phone_note
         argv = [resolve_claude()] + lane_args(alias, spec["about"], "your Runpod GPU server", "drive",
-                                              phone=phone) + passthrough
+                                              phone=phone) + chat + passthrough
         if phone:
             say("phone: message your Telegram bot to talk to this session. Only one claude-alt session "
                 "holds the bot at a time.")
-        say("opening Claude Code on it. Exit Claude Code as usual; the server is deleted after.")
+        say(f"opening Claude Code on it. The server is off after {IDLE_MIN:g} idle minutes and back on your next "
+            "message; exit Claude Code as usual and it is deleted. `claude-alt -r` brings this chat back.")
+        server.quiet = True
+        server.last_used = time.time()   # idle from the moment the chat opens, not from the rental
         rc = run_claude(argv, env).returncode
     finally:
+        server.quiet = False
         if relay:
             relay.close()
         server.stop()
@@ -1462,6 +1788,10 @@ def main(argv=None):
         if name == "server":
             p.add_argument("--no-phone", action="store_true",
                            help="do not connect the Telegram bot to this session")
+            p.add_argument("-r", "--resume", nargs="?", const=True, default=None, metavar="ID",
+                           help="go on with one of this folder's alt chats: pick it from a list, or give its id")
+            p.add_argument("-c", "--continue", dest="cont", action="store_true",
+                           help="go on with this folder's newest alt chat")
     sub.add_parser("models")
     sub.add_parser("server-status")
     sub.add_parser("server-stop")

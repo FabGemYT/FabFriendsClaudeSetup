@@ -110,6 +110,9 @@ class Fake:
         self.vision = True          # the model server sees pictures (False: it refuses them, like llama.cpp)
         self.props_vision = None    # what /props claims, when it differs from what the server does
         self.searches = []          # queries the fake search MCP server answered
+        # plan 3j: a model call reaches only a machine that exists; the next call can be held back
+        self.first_byte_delay = 0   # seconds the next model call waits before its first byte
+        self.rented = set()         # every machine id this fake handed out
 
 
 FAKE = Fake()
@@ -441,15 +444,25 @@ class Handler(BaseHTTPRequestHandler):
                        "dataCenterId": (body.get("dataCenterIds") or [None])[0], "cudaVersion": "13.0",
                        "runtime": None if pid in FAKE.silent_pods else {"uptime": 30}}
                 FAKE.pods[pid] = pod
+                FAKE.rented.add(pid)
                 FAKE.created.append(body)
                 return self._send(201, pod)
         if re.match(r"^/proxy/[^/]+/v1/messages/count_tokens", p):
             return self._send(200, {"input_tokens": 1000})
-        if re.match(r"^/proxy/[^/]+/v1/messages", p):
+        m = re.match(r"^/proxy/([^/]+)/v1/messages", p)
+        if m:
+            pod = m.group(1).split("-")[0]
+            with FAKE.lock:   # a machine this fake rented, since deleted or stopped by its lease
+                gone = pod in FAKE.rented and (FAKE.pods.get(pod) or {}).get("status") != "RUNNING"
+            if gone:   # Runpod's proxy: no such machine (deleted, or stopped by its lease)
+                return self._send(404, {"error": "pod not found"})
             return self._messages(body)
         return self._send(404, {"error": "no route"})
 
     def _messages(self, body):
+        with FAKE.lock:
+            delay, FAKE.first_byte_delay = FAKE.first_byte_delay, 0
+        time.sleep(delay)
         # Behave like llama.cpp running a Qwen 3.x chat template: a system message anywhere but
         # first is refused (that template raises "System message must be at the beginning.").
         if any(isinstance(m, dict) and m.get("role") == "system" for m in body.get("messages") or []):
@@ -485,7 +498,9 @@ class Handler(BaseHTTPRequestHandler):
                                   "results_list": [text_of(b.get("content")) for b in results],
                                   "effort": (body.get("output_config") or {}).get("effort"),
                                   "images": json.dumps(msgs).count('"type": "image"'),
-                                  "last": text_of((msgs[-1] if msgs else {}).get("content"))[:160]})
+                                  "last": text_of((msgs[-1] if msgs else {}).get("content"))[:160],
+                                  "pod": re.match(r"^/proxy/([^/-]+)", self.path).group(1),
+                                  "convo": " ".join(text_of(m.get("content")) for m in msgs)})
             # Only the main conversation (it offers tools) follows the script; Claude Code's side
             # requests (titles, summaries) carry no tools and always get plain text.
             scripted = bool(body.get("tools")) and len(results) < len(FAKE.script)
@@ -556,11 +571,11 @@ ST = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ST)
 
 
-def run_alt(*args, cwd=None, timeout=180, extra_env=None):
+def run_alt(*args, cwd=None, timeout=180, extra_env=None, input_text=None):
     env = dict(ENV)
     env.update(extra_env or {})
     try:
-        return subprocess.run([sys.executable, str(SCRIPT), *args], env=env, cwd=cwd or TMP,
+        return subprocess.run([sys.executable, str(SCRIPT), *args], env=env, cwd=cwd or TMP, input=input_text,
                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired as e:
         tail = lambda b: (b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or ""))[-1500:]  # noqa: E731
@@ -899,6 +914,17 @@ def test_lane_args_carry_every_safeguard():
           "a long re-read (pings only, about 9 minutes near 1M) is not cut off; a dead line still is after 5")
     check(CA.lane_env("http://u", "t", "qwen4", CA.SERVER_MODELS["qwen4"]["ctx"], "server")["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
           == "1048576", "Claude Code is told the window is 1M")
+    # plan 3j
+    for name, a in (("drive", drive), ("phone", phone), ("delegate", dele)):
+        note = a[a.index("--append-system-prompt") + 1]
+        check(a[a.index("--name") + 1] == "ALT · qwen38" and a[a.index("--name") + 2].startswith("--"),
+              f"{name}: the session is named ALT, so `claude -r` tells it apart from Opus chats")
+        check(all(x in note for x in ("several tool calls", "one short script", "Grep and Glob", "never run grep -r",
+                                       ".jsonl", "as soon as you have the facts", "questions for the user",
+                                       "every five minutes")),
+              f"{name}: told to work the way Opus does: few large steps, no record digging, deliver, keep the owner posted")
+    check("--name" not in ask and "Work the way Claude Opus does" not in an, "ask stays as it was")
+    check("Progress lines during long work go to the phone the same way" in pn, "on the phone, progress goes by the reply tool")
 
 
 def test_tool_search_is_answered_by_the_relay():
@@ -2159,6 +2185,260 @@ def test_studio_album_arrives_through_the_poller():
     check(st.jobs.qsize() == 1 and not st.albums_open, "a later poll hands the whole album over as one job")
     check([c.get("timeout") for c in sent("getUpdates") if c.get("limit") != 1][-1] == 1, "while collecting, polls are short")
 
+# --------------------------------------------------------------------------- the same chat again, idle stops (plan 3j)
+
+def chat_record(folder, sid, model, said, when, phone=False, filler=0, then_synthetic=False, then_summary=False):
+    """A chat record shaped like Claude Code's: the owner's message, then the model's reply."""
+    folder.mkdir(parents=True, exist_ok=True)
+    text = (f'<channel source="plugin:telegram:telegram" chat_id="4242" message_id="9" user="z">\n{said}\n</channel>'
+            if phone else said)
+    rows = []
+    if filler:   # a long Opus record that began as an alt chat: only its end decides
+        rows.append({"type": "assistant", "message": {"model": "qwen4", "content": []}})
+        rows += [{"type": "progress", "pad": "x" * 1000}] * filler
+    rows += [{"type": "user", "isMeta": phone, "message": {"role": "user", "content": text}},
+             {"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": "ok"}]}}]
+    if then_synthetic:
+        rows.append({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "API Error"}]}})
+    if then_summary:
+        rows.append({"type": "user", "isCompactSummary": True, "message": {"role": "user", "content": "This session is being continued"}})
+    f = folder / f"{sid}.jsonl"
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    os.utime(f, (when, when))
+    return f
+
+
+def test_resume_lists_only_alt_chats_and_a_cancelled_pick_starts_nothing():
+    root, here = TMP / "cfg" / "projects", TMP / "my app"
+    here.mkdir(exist_ok=True)
+    folder = CA.project_dir(here, root)
+    check(folder.name == re.sub(r"[^A-Za-z0-9]", "-", str(here)), f"Claude Code's folder name for the path: {folder.name}")
+    now = time.time()
+    chat_record(folder, "opus-old", "claude-opus-5-5", "an opus plan", now - 500)
+    chat_record(folder, "alt-phone", "qwen4", "make the pages", now - 400, phone=True, then_summary=True)
+    big = chat_record(folder, "opus-big", "claude-opus-5-5[1m]", "the big opus chat", now - 300, filler=5000)
+    chat_record(folder, "alt-new", "qwen4", "fix  the\nbug", now - 200, then_synthetic=True)
+    chat_record(folder, "opus-new", "claude-opus-5-5", "newest of all, opus", now - 100)
+    mixed = chat_record(folder, "opus-then-alt", "claude-opus-5-5", "old words on opus", now - 150)
+    with open(mixed, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "new words on alt"}}) + "\n")
+        f.write(json.dumps({"type": "assistant", "message": {"model": "qwen4", "content": []}}) + "\n")
+    os.utime(mixed, (now - 150, now - 150))
+    check(big.stat().st_size > 4_500_000, "one record is bigger than the slice read from its end")
+    chats = CA.alt_chats(here, root)
+    check([c[0] for c in chats] == ["opus-then-alt", "alt-new", "alt-phone"], f"only alt chats, newest first: {chats}")
+    chats = chats[1:]
+    check(CA.alt_chats(here, root)[0][2] == "new words on alt", "a chat that went on in alt: its last reply decides, the owner's last words show")
+    check(chats[0][2] == "fix the bug" and chats[1][2] == "make the pages",
+          f"the owner's last words, from the terminal or the owner's phone (a compaction summary is not the owner's): {chats}")
+    NS = lambda **k: type("NS", (), {"resume": None, "cont": False, **k})()  # noqa: E731
+    check(CA.pick_chat(NS()) == [] and CA.pick_chat(NS(resume="abc-123")) == ["--resume", "abc-123"],
+          "plain claude-alt is a new chat; an id passes straight on")
+    import builtins
+    real_input, real_alt = builtins.input, CA.alt_chats
+    CA.alt_chats = lambda cwd=None, root_=None: chats
+    try:
+        check(CA.pick_chat(NS(cont=True)) == ["--resume", "alt-new"], "-c: the newest alt chat")
+        for typed, want in (("2", ["--resume", "alt-phone"]), ("", None), ("9", None), ("x", None)):
+            builtins.input = lambda prompt="": typed
+            check(CA.pick_chat(NS(resume=True)) == want, f"-r then {typed!r}: {want}")
+        CA.alt_chats = lambda cwd=None, root_=None: []
+        check(CA.pick_chat(NS(cont=True)) == [] and CA.pick_chat(NS(resume=True)) == [],
+              "no alt chat here yet: a new one starts")
+    finally:
+        builtins.input, CA.alt_chats = real_input, real_alt
+    r = run_alt("-r", cwd=here, input_text="\n", extra_env={"CLAUDE_CONFIG_DIR": str(TMP / "cfg")})
+    out = r.stdout + r.stderr
+    check(r.returncode == 0 and '"fix the bug"' in out and '"make the pages"' in out and "an opus plan" not in out
+          and "nothing started." in out, f"the real command lists alt chats only, and Enter alone starts nothing: {out[-600:]}")
+    check(FAKE.created == [] and FAKE.catalog_queries == [], "a cancelled pick rents nothing and asks Runpod nothing")
+
+
+def test_cli_accepts_resume_and_continue_like_claude():
+    seen = []
+    real = CA.cmd_drive
+    CA.cmd_drive = lambda ns, pt: seen.append((ns.model, ns.resume, ns.cont, ns.no_phone, pt)) or 0
+    try:
+        for argv in (["-r"], ["-c"], ["-r", "abc-123"], ["qwen4", "-c"], ["--no-phone", "-r"], ["--", "-r"], ["server", "-c"]):
+            CA.main(argv)
+    finally:
+        CA.cmd_drive = real
+    check(seen == [(None, True, False, False, []), (None, None, True, False, []), (None, "abc-123", False, False, []),
+                   ("qwen4", None, True, False, []), (None, True, False, True, []), (None, None, False, False, ["-r"]),
+                   (None, None, True, False, [])], f"-r, -c and -r <id> reach the launcher; -- still passes on: {seen}")
+
+
+def model_call(relay, text="hi", key="k", path="/v1/messages?beta=true", timeout=30, before=()):
+    msgs = [*before, {"role": "user", "content": text}]
+    body = json.dumps({"model": "qwen4", "max_tokens": 16, "messages": msgs}).encode()
+    req = urllib.request.Request(relay.url + path, data=body, headers={"content-type": "application/json",
+                                                                       "authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def wait_for(cond, secs=8.0):
+    end = time.time() + secs
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.1)
+    return cond()
+
+
+def test_idle_server_is_deleted_and_the_next_call_wakes_one():
+    rp = CA.Runpod("fake-runpod-key")
+    srv = CA.Server(rp, "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
+    srv.start()
+    relay = CA.Relay(srv.url, server=srv)
+    phone_env = CA.TELEGRAM_ENV
+    saved_retry = CA.WAKE_RETRY_SEC
+    try:
+        srv.idle_sec = 0.5
+        code, ans = model_call(relay, key=srv.key)
+        check(code == 200 and FAKE.messages[-1]["pod"] == "pod1", f"a call reaches the machine: {code} {ans}")
+        FAKE.first_byte_delay = 2.5
+        held = threading.Thread(target=model_call, args=(relay,), kwargs={"key": srv.key})
+        held.start()
+        time.sleep(1.8)
+        check("pod1" in FAKE.pods, "a call still running keeps the machine, however long it takes")
+        held.join()
+        check(wait_for(lambda: srv.pod_id is None and FAKE.pods == {}), f"idle: the machine is deleted: {FAKE.pods}")
+        check(not (CA.STATE / "servers" / "pod1.json").exists(), "and a quick `ask` can no longer borrow it")
+        code, _ = model_call(relay, key=srv.key, path="/v1/messages/count_tokens?beta=true")
+        check(code == 404 and len(FAKE.created) == 1, f"a token count while it is off wakes nothing: {code}")
+        srv.idle_sec = 600
+        out = []
+        both = [threading.Thread(target=lambda: out.append(model_call(relay, key=srv.key))) for _ in range(2)]
+        [th.start() for th in both]
+        [th.join() for th in both]
+        check([c for c, _ in out] == [200, 200] and len(FAKE.created) == 2 and FAKE.messages[-1]["pod"] == "pod2"
+              and FAKE.messages[-2]["pod"] == "pod2", f"two calls at once wake one machine and both get answers: {out}")
+        FAKE.pods["pod2"]["status"] = "EXITED"   # its lease ran out while the laptop slept
+        srv.lease_until = 0
+        code, _ = model_call(relay, key=srv.key)
+        check(code == 200 and FAKE.messages[-1]["pod"] == "pod3" and "pod2" not in FAKE.pods,
+              f"a machine that stopped by itself is replaced on the next call: {code} {list(FAKE.pods)}")
+        FAKE.pods["pod3"]["status"] = "EXITED"   # stopped although its lease looked fine: the renewals notice
+        check(wait_for(lambda: srv.pod_id is None and "pod3" not in FAKE.pods), "the lease check notices a stopped machine")
+        FAKE.gpus = []
+        queries = len(FAKE.catalog_queries)
+        code, ans = model_call(relay, key=srv.key)
+        check(code == 503 and "no suitable GPU" in ans["error"]["message"], f"a start that fails says why: {code} {ans}")
+        asked = len(FAKE.catalog_queries)
+        code, _ = model_call(relay, key=srv.key)
+        check(code == 503 and len(FAKE.catalog_queries) == asked > queries,
+              "Claude Code's own retries do not start machine after machine")
+        CA.WAKE_RETRY_SEC = 0
+        model_call(relay, key=srv.key)
+        check(len(FAKE.catalog_queries) > asked, "after a pause, the next call tries again")
+        phone_env.parent.mkdir(parents=True, exist_ok=True)
+        phone_env.write_text(f"TELEGRAM_BOT_TOKEN={STUDIO_TOKEN}\n", encoding="utf-8")
+        relay.phone = CA.phone_note
+        FAKE.gpus = [GPU_A40]
+        FAKE.tg_calls.clear()
+        from_phone = '<channel source="plugin:telegram:telegram" chat_id="4242" message_id="7" user="z">\nhi\n</channel>'
+        model_call(relay, key=srv.key, before=[{"role": "user", "content": from_phone}, {"role": "assistant", "content": "ok"}])
+        check(not FAKE.tg_calls, "a wake for a message typed in the terminal sends nothing to the phone, "
+                                 "even when an earlier one came from it")
+        srv._delete_current()
+        code, _ = model_call(relay, text=from_phone, key=srv.key)
+        notes = [c for c in FAKE.tg_calls if c["method"] == "sendMessage"]
+        check(code == 200 and len(notes) == 1 and str(notes[0]["chat_id"]) == "4242"
+              and "Waking up the alt server" in notes[0]["text"], f"a phone message that wakes it is told so: {notes}")
+        srv._delete_current()
+        FAKE.gpus, FAKE.tg_calls = [], []
+        model_call(relay, text=from_phone, key=srv.key)
+        texts_ = [c["text"] for c in FAKE.tg_calls if c["method"] == "sendMessage"]
+        check(len(texts_) == 2 and "could not start" in texts_[1] and "claude-alt:" not in texts_[1],
+              f"and so is a start that fails: {texts_}")
+    finally:
+        CA.WAKE_RETRY_SEC = saved_retry
+        relay.close()
+        srv.stop()
+        phone_env.unlink(missing_ok=True)
+    check(FAKE.pods == {}, "nothing left running")
+
+
+def read_lines(proc):
+    """A queue fed with the process's output lines."""
+    import queue
+    q = queue.Queue()
+    threading.Thread(target=lambda: [q.put(line) for line in proc.stdout], daemon=True).start()
+    return q
+
+
+def until_result(q, secs=90):
+    import queue
+    end, seen = time.time() + secs, []
+    while time.time() < end:
+        try:
+            line = q.get(timeout=max(0.1, end - time.time()))
+        except queue.Empty:
+            break
+        seen.append(line)
+        if line.startswith("{") and '"type":"result"' in line.replace(" ", ""):
+            return json.loads(line), seen
+    raise AssertionError("no result: " + "".join(seen)[-1500:])
+
+
+def test_driven_session_sleeps_when_idle_and_wakes_for_the_same_chat():
+    repo = git_repo("idle-repo", {"README.md": "hi\n"})
+    env = dict(ENV, CLAUDE_ALT_IDLE_MIN="0.25")   # 15 seconds: longer than Claude Code takes to open
+    proc = subprocess.Popen([sys.executable, str(SCRIPT), "server", "--no-phone", "--", "-p", "--input-format", "stream-json",
+                             "--output-format", "stream-json", "--verbose"], cwd=repo, env=env, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+    q = read_lines(proc)
+    say_ = lambda text: (proc.stdin.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n"),  # noqa: E731
+                         proc.stdin.flush())
+    try:
+        say_("the code word is plum-77; answer ok")
+        first, lines = until_result(q)
+        calls = len(FAKE.messages)
+        gone = wait_for(lambda: FAKE.pods == {}, 30)
+        check(gone and proc.poll() is None and len(FAKE.created) == 1,
+              f"idle: the machine is deleted while the session stays open: pods {FAKE.pods}, exit {proc.poll()}, "
+              f"machines {len(FAKE.created)}, said: {''.join(l for l in lines if not l.startswith('{'))[-800:]}")
+        time.sleep(2)
+        check(len(FAKE.messages) == calls, f"an idle Claude Code calls nothing on its own: {len(FAKE.messages) - calls}")
+        say_("what was the code word?")
+        second, _ = until_result(q)
+        main = [m for m in FAKE.messages if m.get("tools")]
+        check(len(FAKE.created) == 2 and main[-1]["pod"] == "pod2" and "plum-77" in main[-1]["convo"]
+              and not second.get("is_error"),
+              f"the next message woke a new machine, which got the whole chat: {len(FAKE.created)} {main[-1]['pod']}")
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    check(FAKE.pods == {}, "closing the session deletes everything")
+
+
+def test_continue_goes_on_with_the_same_chat_on_a_new_server():
+    repo = git_repo("resume-repo", {"README.md": "hi\n"})
+    folder = CA.project_dir(repo)   # Claude Code's real chats folder, as for every real session in this file
+    try:
+        r1 = drive("the code word is plum-77; answer ok", repo)
+        check(r1.returncode == 0 and len(FAKE.created) == 1, f"a first chat: {(r1.stdout + r1.stderr)[-500:]}")
+        chats = CA.alt_chats(repo)
+        check(len(chats) == 1 and "plum-77" in chats[0][2], f"it is an alt chat: {chats}")
+        r2 = run_alt("server", "--no-phone", "-c", "--", "-p", "what was the code word?", cwd=repo)
+        out = r2.stdout + r2.stderr
+        main = [m for m in FAKE.messages if m.get("tools")]
+        check(r2.returncode == 0 and "going on with your latest alt chat here" in out and len(FAKE.created) == 2
+              and main[-1]["pod"] == "pod2" and "plum-77" in main[-1]["convo"],
+              f"-c resumed that chat on a new machine, with what came before: {out[-600:]}")
+        record = (folder / f"{chats[0][0]}.jsonl").read_text(encoding="utf-8")
+        check("ALT · qwen4" in record, "the chat carries its ALT name")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    check(FAKE.pods == {}, "both machines deleted")
+
 
 if __name__ == "__main__":
     only = sys.argv[1:]
@@ -2191,7 +2471,11 @@ if __name__ == "__main__":
                test_studio_photo_edit_end_to_end, test_studio_albums_replies_and_waiting_photos,
                test_studio_photo_videos_and_reference_video, test_studio_every_clip_is_fast_unless_quality_mode,
                test_studio_stuck_gpu_is_replaced,
-               test_studio_album_arrives_through_the_poller):
+               test_studio_album_arrives_through_the_poller,
+               test_resume_lists_only_alt_chats_and_a_cancelled_pick_starts_nothing,
+               test_cli_accepts_resume_and_continue_like_claude, test_idle_server_is_deleted_and_the_next_call_wakes_one,
+               test_driven_session_sleeps_when_idle_and_wakes_for_the_same_chat,
+               test_continue_goes_on_with_the_same_chat_on_a_new_server):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)
     SERVER.shutdown()
@@ -2204,4 +2488,8 @@ if __name__ == "__main__":
         shutil.rmtree(TMP, **({"onexc": again} if sys.version_info >= (3, 12) else {"onerror": again}))
     except OSError:
         pass
+    # The real Claude Code files each test session's chat under ~/.claude/projects, in a folder named
+    # after the test's own temporary path: remove this run's, or every run leaves some behind.
+    for chats in CA.project_dir(TMP).parent.glob(CA.project_dir(TMP).name + "*"):
+        shutil.rmtree(chats, ignore_errors=True)
     sys.exit(1 if failed else 0)

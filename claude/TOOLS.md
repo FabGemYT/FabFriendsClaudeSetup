@@ -958,7 +958,8 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     to Runpod's API or a pod (the relay's model requests included) 42 s. `claude-alt.py` sorts IPv4
     first for its whole process; IPv6 is still tried after. Measured: GPU catalog 43.8 → 1.1 s,
     Telegram 21 → 0.5 s.
-  - Server money: one pod per session, deleted on exit; Runpod's `stopAt` lease (20 minutes,
+  - Server money: one pod per session, deleted on exit and, in a driven session, after 30 idle
+    minutes (the next message rents a new one, plan 3j); Runpod's `stopAt` lease (20 minutes,
     renewed every 4) stops it by itself if the launcher dies or Windows restarts; closing the
     window deletes it first; leftovers are deleted at the next start; `claude-alt server-stop`
     deletes them all. Cheapest in-stock NVIDIA card that fits, $1.50/hour ceiling unless
@@ -1088,6 +1089,36 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     in N s"). Measured on an A40: 50 s, ready in 1.0 minute (8.5 before); with q8_0 values it wrote
     86.0, 84.9 and 75.8 tokens/s at 33k, 52k and 207k tokens (79.6 and 70.3 at 33k and 51k with
     q4_0 values), and the real driven session passed in 55.7 s. Other models keep `-hf`.
+  - **Used like Opus, day to day (18 Dec, plan 3j).** *Speed:* the owner's first plan request took 46 min
+    and 315 steps (Opus: about 11 min). Each step was quick (5.3 s median; the server needs 0.25 s
+    to begin one, then writes 72 tokens/s), but the model ran one small command per step, grepped
+    whole projects, scanned a 1.8 GB `.jsonl` record over and over and chased one detail, without a
+    word to the owner. Driven and delegated sessions now read how to work: several calls per step, one
+    script for many facts, Grep/Glob, no `.jsonl` digging, deliver the plan once its facts are in,
+    and a progress line about every 5 minutes (on the phone through the reply tool). Claude Code's
+    own "keep the user updated" reminder reaches Opus sessions only (measured: none in the alt
+    record). *The same chat again:* `claude-alt -r` lists this folder's alt chats (a chat counts as
+    alt when its last reply came from a non-Claude model, read from the end of its record, so a
+    2 GB record costs one small read) and resumes the one the owner picks; `claude-alt -c` takes the
+    newest; plain `claude-alt` is a new chat, like `claude`. Every lane session is named
+    `ALT · <model>` (prompt box, `/resume` list, window title). Never open an alt chat with plain
+    `claude -r`: the whole chat would go to Anthropic. *Idle:* the owner's laptop never sleeps by itself
+    and Claude Code holds it awake while it works, so an open window used to bill all night. Now
+    the machine is deleted after 30 minutes with no model call (`CLAUDE_ALT_IDLE_MIN`; 0 turns it
+    off), the window and chat stay, and the next model call rents a new machine with the same key
+    (`Server.ensure`, under one lock: two calls at once start one machine); a token count or other
+    call never wakes it; a machine stopped by its lease (laptop asleep, network down) is replaced
+    the same way; a failed start says why and waits 2 minutes before trying again. A phone message
+    that wakes it gets "⏳ Waking up the alt server" on Telegram. The cost line at exit counts
+    machine minutes. *Waiting for headers:* through `ANTHROPIC_BASE_URL` Claude Code runs no
+    first-byte deadline; it waits up to `API_TIMEOUT_MS` (10 min) and the body idle timeout (15 min
+    here, set by `CLAUDE_STREAM_IDLE_TIMEOUT_MS`), then sends once more, and that retry waits for
+    the same start (docs, network-config "Streaming idle watchdogs"; a reply held 25 s with the
+    first-byte setting at its floor was waited for). *Live, 18 Dec (A40, about $0.23):* the 17 Dec
+    plan request came back in 12.2 minutes, 25 steps and 35 commands (46.0, 315 and 325 before),
+    with a progress line every 0.1 to 2.8 minutes and no whole-project grep or `.jsonl` read; an
+    idle stop and a wake answered in 107 s with the chat remembered; `-c` resumed it on a new
+    machine in 77 s; search, picture, PDF and command all passed.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served
