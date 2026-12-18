@@ -30,7 +30,8 @@ What these sessions do not have (Anthropic's rules, nothing here can change them
 Control (it only works on Anthropic's own servers) and auto mode (its safety check would run
 on the other model). A driven session runs commands without asking (The owner's choice, 17 Dec); the owner's
 deny rules and guard hooks still apply. Web search goes through Exa's free search server, and
-pictures and PDFs reach the model (plan step 3h).
+pictures and PDFs reach the model (plan step 3h). A model that repeats one tool call and gets the
+same answer is told so from the 5th time, and its turn ends at the 10th (plan step 3k).
 Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, no money).
 """
 import argparse
@@ -900,15 +901,17 @@ def send_error(h, code, etype, message):
 TELEGRAM_CHAT = re.compile(r'<channel source="plugin:telegram[^"]*" chat_id="(-?\d+)"')
 
 
-def phone_chat(body):
-    """The Telegram chat a model call answers: set when the newest user message came from the owner's phone."""
+def phone_chat(body, anywhere=False):
+    """The Telegram chat a model call answers: set when the newest user message came from the owner's phone.
+    anywhere: the chat of the newest message in the conversation that came from it."""
     for m in reversed((body or {}).get("messages") or []):
         if isinstance(m, dict) and m.get("role") == "user":
             for b in _blocks(m.get("content")):
                 hit = TELEGRAM_CHAT.search(b.get("text") or "") if b.get("type") == "text" else None
                 if hit:
                     return hit.group(1)
-            return None
+            if not anywhere:
+                return None
     return None
 
 
@@ -1131,6 +1134,117 @@ def _media(blocks, images):
     return out
 
 
+# A loop stop (plan 3k). The owner's first overnight run (18 Dec) repeated one read-only command 2,082
+# times in a row, six and a half hours, until Claude Code's own summary ended it; nothing else stops
+# a loop: the idle stop never fires while the model keeps calling. Like Gemini CLI (5 identical
+# calls in a row), Roo Code (3) and the OpenHands SDK (the same action with the same observation,
+# 4 times), a step counts only when its call AND its answer repeat, so polling whose answer changes
+# and tests re-run after an edit never count. From the 5th repeat the answer carries a note; at the
+# 10th the relay ends the turn itself.
+LOOP_NOTE_AT = 5
+LOOP_STOP_AT = 10
+
+
+def _step_key(call_msg, answer_msg):
+    """What one model step did: its tool calls and their answers, without tool ids or the reminders
+    Claude Code attaches. None when the pair is not a tool step."""
+    calls = [[b.get("name"), b.get("input")] for b in _blocks(call_msg.get("content")) if b.get("type") == "tool_use"]
+    answers = [[b.get("content"), bool(b.get("is_error"))]
+               for b in _blocks(answer_msg.get("content")) if b.get("type") == "tool_result"]
+    return json.dumps([calls, answers], sort_keys=True) if calls and answers else None
+
+
+def repeat_run(msgs):
+    """The latest steps in a row in which the model made the same tool call(s) and got the same
+    answer(s): the positions of the user messages holding those answers, oldest first. Claude Code's
+    mid-conversation system messages are skipped; a message without a tool answer (The owner's) ends it."""
+    def back(i):
+        while i >= 0 and isinstance(msgs[i], dict) and msgs[i].get("role") == "system":
+            i -= 1
+        return i
+
+    run, key, i = [], None, back(len(msgs) - 1)
+    while i >= 1 and isinstance(msgs[i], dict) and msgs[i].get("role") == "user":
+        j = back(i - 1)
+        if j < 0 or not isinstance(msgs[j], dict) or msgs[j].get("role") != "assistant":
+            break
+        k = _step_key(msgs[j], msgs[i])
+        if k is None or (key is not None and k != key):
+            break
+        key = k
+        run.append(i)
+        i = back(j - 1)
+    return run[::-1]
+
+
+def loop_note(count):
+    return (f"<system-reminder>claude-alt: this same tool call has now returned this same result {count} times in a "
+            "row. Repeating it will not change the result. Stop and think about why, then change your approach, "
+            f"or tell the user what is blocking you. At {LOOP_STOP_AT} in a row this turn is ended.</system-reminder>")
+
+
+def note_repeats(msgs):
+    """From the LOOP_NOTE_AT-th repeated answer on, each one carries loop_note, on its last tool
+    answer. Worked out again from Claude Code's history on every call, so each note stays the same
+    from one call to the next and the server's cache of the conversation holds."""
+    run = repeat_run(msgs)
+    if len(run) < LOOP_NOTE_AT:
+        return msgs
+    msgs = list(msgs)
+    for count, i in enumerate(run, 1):
+        if count < LOOP_NOTE_AT:
+            continue
+        content = _blocks(msgs[i].get("content"))
+        last = max(n for n, b in enumerate(content) if b.get("type") == "tool_result")
+        answer, note = dict(content[last]), loop_note(count)
+        inner = answer.get("content")
+        answer["content"] = (inner + [{"type": "text", "text": note}] if isinstance(inner, list)
+                             else f"{inner or ''}\n\n{note}")
+        msgs[i] = {**msgs[i], "content": content[:last] + [answer] + content[last + 1:]}
+    return msgs
+
+
+LOOP_STOP_TEXT = ("⏸ claude-alt stopped a loop: the same tool call came back with the same result {n} times in a row, "
+                  "so this turn ended here instead of running it again. Nothing else was changed. Reply to continue.")
+
+
+def send_text_answer(h, body, text, size):
+    """A finished assistant turn written by the relay itself, in the Messages API's shape: streamed
+    when the call asked for a stream. The input count is the conversation's rough size (about 4
+    bytes a token), so Claude Code's view of how full the window is stays about right."""
+    usage = {"input_tokens": size // 4, "output_tokens": 0, "cache_read_input_tokens": 0,
+             "cache_creation_input_tokens": 0}
+    message = {"id": f"msg_claude_alt_{secrets.token_hex(8)}", "type": "message", "role": "assistant",
+               "model": body.get("model"), "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage}
+    try:
+        if not body.get("stream"):
+            data = json.dumps({**message, "content": [{"type": "text", "text": text}],
+                               "stop_reason": "end_turn"}).encode()
+            h.send_response(200)
+            h.send_header("content-type", "application/json")
+            h.send_header("Content-Length", str(len(data)))
+            h.end_headers()
+            h.wfile.write(data)
+            return
+        h.send_response(200)
+        h.send_header("content-type", "text/event-stream")
+        h.end_headers()
+        for name, event in (
+                ("message_start", {"type": "message_start", "message": message}),
+                ("content_block_start", {"type": "content_block_start", "index": 0,
+                                         "content_block": {"type": "text", "text": ""}}),
+                ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                         "delta": {"type": "text_delta", "text": text}}),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                                   "usage": {"output_tokens": 0}}),
+                ("message_stop", {"type": "message_stop"})):
+            h.wfile.write(f"event: {name}\ndata: {json.dumps(event)}\n\n".encode())
+        h.wfile.flush()
+    except OSError:
+        pass
+
+
 def adapt_request(body, dropped=frozenset(), images=True):
     """What the relay changes in a /v1/messages body so an open model server takes it:
     - tool search answered here, as Anthropic's server would: a tool marked defer_loading goes up
@@ -1140,9 +1254,13 @@ def adapt_request(body, dropped=frozenset(), images=True):
       context_management) and Anthropic's server tools (no input schema) left out; tools the server
       refused earlier in this session (dropped) left out;
     - each PDF sent as its text, and pictures as a note when the server cannot see (images False);
-    - mid-conversation system messages folded (fold_system_messages)."""
+    - mid-conversation system messages folded (fold_system_messages);
+    - from the 5th identical tool call with the same answer in a row, a note in that answer
+      (note_repeats, plan 3k)."""
     body = dict(body)
     body.pop("context_management", None)
+    if isinstance(body.get("messages"), list):
+        body["messages"] = note_repeats(body["messages"])
     msgs = body.get("messages")
     refs, defs = _tool_refs(msgs), {}
     if isinstance(body.get("tools"), list):
@@ -1204,7 +1322,8 @@ class Relay:
     "JSON schema error" answer leaves out the tool it names and sends again, and an "image input is
     not supported" answer turns pictures into a note for the rest of the session and sends again
     (at most twice in all), so one picture can never end a session. In a driven session the server's
-    machine is off while idle, and the next model call wakes it first (Server.ensure, plan 3j)."""
+    machine is off while idle, and the next model call wakes it first (Server.ensure, plan 3j). A
+    model stuck repeating one tool call is told from the 5th repeat and stopped at the 10th (plan 3k)."""
 
     def __init__(self, upstream, images=True, server=None):
         self.upstream = upstream.rstrip("/")
@@ -1234,8 +1353,16 @@ class Relay:
 
     def forward(self, h, data):
         srv = self.server
+        body = None
+        if h.command == "POST" and h.path.split("?")[0] == "/v1/messages" and data:
+            try:
+                body = json.loads(data)
+            except ValueError:
+                pass
+            if isinstance(body, dict) and self.stop_loop(h, body, len(data)):
+                return
         if srv is None:
-            return self._send(h, data, self.upstream)
+            return self._send(h, data, self.upstream, body)
         if not (h.command == "POST" and h.path.split("?")[0] == "/v1/messages"):
             if not srv.pod_id:   # off while idle: a token count or the like never wakes it
                 return send_error(h, 404, "not_found_error", "claude-alt: the model server is off while idle.")
@@ -1244,9 +1371,27 @@ class Relay:
         if problem:
             return send_error(h, 503, "api_error", problem)
         try:
-            return self._send(h, data, url)
+            return self._send(h, data, url, body)
         finally:
             srv.done()
+
+    def stop_loop(self, h, body, size):
+        """At the LOOP_STOP_AT-th identical tool call with the same answer, end the turn here: nothing
+        reaches the server (so nothing wakes it), and the owner's phone hears why once. True when it did."""
+        msgs = body.get("messages")
+        run = repeat_run(msgs) if isinstance(msgs, list) else []
+        if len(run) == LOOP_NOTE_AT:
+            log("loop_note", repeats=len(run))
+        if len(run) < LOOP_STOP_AT:
+            return False
+        log("loop_stop", repeats=len(run))
+        send_text_answer(h, body, LOOP_STOP_TEXT.format(n=len(run)), size)
+        chat = phone_chat(body, anywhere=True) if self.phone else None
+        if chat:
+            telegram_send(chat, f"⏸️ Alt stopped a loop: it made the same call {len(run)} times in a row and got the "
+                                "same answer every time, so it stopped instead of going on. Nothing else changed. "
+                                f"Reply here to continue. The server switches off after {IDLE_MIN:g} idle minutes.")
+        return True
 
     def tell_phone(self, data, why):
         """When the call that wakes the server answers a message from the owner's phone, tell the phone."""
@@ -1257,11 +1402,10 @@ class Relay:
         if chat:
             self.phone(chat, why, len(data))
 
-    def _send(self, h, data, base):
+    def _send(self, h, data, base, body=None):
         u = urllib.parse.urlsplit(base)
         scheme, netloc, prefix = u.scheme, u.netloc, u.path.rstrip("/")
-        body = None
-        if data and h.path.split("?")[0].startswith("/v1/messages"):
+        if body is None and data and h.path.split("?")[0].startswith("/v1/messages"):
             try:
                 body = json.loads(data)
             except ValueError:

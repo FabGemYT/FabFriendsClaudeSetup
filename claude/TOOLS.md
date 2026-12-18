@@ -1119,6 +1119,20 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     with a progress line every 0.1 to 2.8 minutes and no whole-project grep or `.jsonl` read; an
     idle stop and a wake answered in 107 s with the chat remembered; `-c` resumed it on a new
     machine in 77 s; search, picture, PDF and command all passed.
+  - **A loop stop (18 Dec, plan 3k).** The owner's first overnight run repeated one read-only command
+    2,082 times in a row (six and a half hours, no thinking at all) until Claude Code's own
+    auto-summary at 967k tokens ended it; nothing else stops a loop, and the idle stop never fires
+    while the model keeps calling. The relay now counts the latest steps in a row with the same tool
+    call(s) and the same answer(s) (`repeat_run`: tool ids and attached reminders ignored, a message
+    from the owner starts again). From the 5th, the answer carries a note inside the tool result, the same
+    on every call so the server's cache holds (`note_repeats`); at the 10th the relay answers with a
+    finished turn itself (`stop_loop`, `send_text_answer`): nothing reaches the server, so nothing
+    wakes it, the owner's phone gets one line, and `loop_note`/`loop_stop` go to the log. Rules followed:
+    Gemini CLI 5, Roo Code 3, the OpenHands SDK 4 (same action and observation). Replayed on the owner's
+    chats it fires only on that loop. The test fake now gives each answer its own id, as llama.cpp
+    does: Claude Code joins answers that share an id into one message. *Live (A40, $0.02):* Qwen told
+    to keep checking a file that never changes thought again only after the note (834 characters,
+    none on steps 2 to 5), kept checking as told, and the turn ended at the 10th repeat.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served

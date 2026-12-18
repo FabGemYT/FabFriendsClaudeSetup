@@ -513,8 +513,11 @@ class Handler(BaseHTTPRequestHandler):
             inp = json.loads(json.dumps(inp).replace("<CWD>", (cwd.group(1).strip() if cwd else ".").replace("\\", "/")))
             block, stop = {"type": "tool_use", "id": f"toolu_{len(results)}", "name": name, "input": inp}, "tool_use"
         usage = {"input_tokens": 100, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        # Each answer its own id, as llama.cpp gives: Claude Code joins answers that share an id into one
+        # message, so a fixed id turned every step of a turn into one long message (found 18 Dec).
+        mid = f"msg_fake_{os.urandom(6).hex()}"
         if not body.get("stream"):
-            return self._send(200, {"id": "msg_fake", "type": "message", "role": "assistant", "model": body.get("model"),
+            return self._send(200, {"id": mid, "type": "message", "role": "assistant", "model": body.get("model"),
                                     "content": [block], "stop_reason": stop, "stop_sequence": None, "usage": usage})
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
@@ -523,7 +526,7 @@ class Handler(BaseHTTPRequestHandler):
         def ev(name, data):
             self.wfile.write(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
 
-        ev("message_start", {"type": "message_start", "message": {"id": "msg_fake", "type": "message", "role": "assistant",
+        ev("message_start", {"type": "message_start", "message": {"id": mid, "type": "message", "role": "assistant",
            "model": body.get("model"), "content": [], "stop_reason": None, "stop_sequence": None,
            "usage": {**usage, "output_tokens": 1}}})
         if block["type"] == "tool_use":
@@ -1073,6 +1076,60 @@ def test_system_messages_are_folded_into_user_turns():
     check("between assistant" in last[1]["text"] and "reminder at the end" in last[2]["text"], f"last turn: {last}")
     check(out["system"] == "top" and CA.fold_system_messages({"messages": [{"role": "user", "content": "x"}]}) ==
           {"messages": [{"role": "user", "content": "x"}]}, "untouched when there is nothing to fold")
+
+
+def tool_step(n, cmd="node -e check", answer="aaaaaaa.", error=False, extra=None, calls=1):
+    """One model step as Claude Code sends it: the call(s), then the answer(s). Tool ids differ every time."""
+    uses = [{"type": "tool_use", "id": f"toolu_{n}_{k}", "name": "Bash", "input": {"command": f"{cmd} {k}" if k else cmd}}
+            for k in range(calls)]
+    answers = [{"type": "tool_result", "tool_use_id": u["id"], "content": answer, "is_error": error} for u in uses]
+    return [{"role": "assistant", "content": uses}, {"role": "user", "content": answers + ([{"type": "text", "text": extra}]
+                                                                                           if extra else [])}]
+
+
+def looping(count, start=0, first="carry on with the plan", **kw):
+    """The owner's message, then `count` identical steps (the shape of 18 Dec: one command, one 8-character answer)."""
+    return [{"role": "user", "content": first}] + [m for n in range(start, start + count) for m in tool_step(n, **kw)]
+
+
+NOTE_MARK = "has now returned this same result"
+
+
+def test_a_loop_is_counted_only_when_the_call_and_its_answer_repeat():
+    run = lambda msgs: len(CA.repeat_run(msgs))  # noqa: E731
+    steps = lambda a, b, **kw: [m for n in range(a, b) for m in tool_step(n, **kw)]  # noqa: E731
+    check(CA.LOOP_NOTE_AT == 5 and CA.LOOP_STOP_AT == 10, "a note from the 5th repeat, the turn ends at the 10th")
+    check(run(looping(4)) == 4 and run(looping(2082)) == 2082, "identical steps in a row are counted (18 Dec: 2,082)")
+    style = "<system-reminder>\nthe output style\n</system-reminder>"
+    check(run(looping(6, extra=style)) == 6, "the reminder Claude Code attaches to every answer is ignored")
+    check(run(looping(3) + steps(3, 4, answer="bbbbbbb.") + steps(4, 8)) == 4, "a different answer starts the count again")
+    check(run(looping(6) + steps(6, 7, cmd="node -e other")) == 1, "a different command starts it again")
+    check(run(looping(6) + steps(6, 7, error=True)) == 1, "a failed call is not the same answer as one that worked")
+    stopped = [{"role": "assistant", "content": [{"type": "text", "text": "stopped"}]}, {"role": "user", "content": "try again"}]
+    check(run(looping(6) + stopped + steps(6, 9)) == 3, "a message from the owner starts the count again")
+    check(run(looping(6)[:-1] + [{"role": "user", "content": "next"}]) == 0 and run(looping(0)) == 0 and run([]) == 0,
+          "the owner's newest message, or no steps at all: nothing repeats")
+    between = looping(3) + [{"role": "system", "content": "a reminder"}] + steps(3, 6)
+    check(run(between) == 6, "Claude Code's system messages between steps are skipped")
+    check(run(looping(5, calls=2)) == 5, "steps with several calls count when every call and every answer repeats")
+    half = looping(3, calls=2) + tool_step(3, calls=2)
+    half[-1]["content"][1]["content"] = "different"
+    check(run(half) == 1, "one of several answers differing is a different step")
+    check(run(looping(5, answer=[{"type": "text", "text": "aaaaaaa."}])) == 5, "answers given as a list count the same way")
+
+    adapt = lambda msgs: CA.adapt_request({"model": "qwen4", "messages": msgs})["messages"]  # noqa: E731
+    check(NOTE_MARK not in json.dumps(adapt(looping(4))), "no note before the 5th repeat")
+    nine, eight = adapt(looping(9)), adapt(looping(8))
+    noted = [m for m in nine if NOTE_MARK in json.dumps(m)]
+    check(len(noted) == 5 and "5 times in a row" in json.dumps(noted[0]) and "9 times in a row" in json.dumps(noted[-1]),
+          f"a note on the 5th to the 9th answer, each with its count: {len(noted)}")
+    check(nine[:len(eight)] == eight, "each note stays the same from one call to the next, so the server's cache holds")
+    answer = nine[-1]["content"][0]
+    check(answer["type"] == "tool_result" and answer["content"].startswith("aaaaaaa.") and NOTE_MARK in answer["content"],
+          f"the note sits inside the tool's answer, after it: {answer}")
+    listed = adapt(looping(5, answer=[{"type": "text", "text": "aaaaaaa."}]))[-1]["content"][0]["content"]
+    check(listed[0]["text"] == "aaaaaaa." and NOTE_MARK in listed[-1]["text"], f"and after a listed answer: {listed}")
+    check(CA.adapt_request({"messages": nine}) == {"messages": nine}, "adapting twice adds nothing")
 
 
 def tiny_png(rgb=(30, 90, 200), w=8, h=8):
@@ -2440,6 +2497,90 @@ def test_continue_goes_on_with_the_same_chat_on_a_new_server():
     check(FAKE.pods == {}, "both machines deleted")
 
 
+def relay_call(relay, msgs, stream=False):
+    """One model call through the relay, as Claude Code makes it: (status, content type, text)."""
+    body = json.dumps({"model": "qwen4", "max_tokens": 64, "stream": stream, "messages": msgs,
+                       "tools": [{"name": "Bash", "description": "run a command", "input_schema": {
+                           "type": "object", "properties": {"command": {"type": "string"}}}}]}).encode()
+    req = urllib.request.Request(relay.url + "/v1/messages?beta=true", data=body,
+                                 headers={"content-type": "application/json", "authorization": "Bearer k"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, r.headers.get("content-type") or "", r.read().decode("utf-8")
+
+
+def test_relay_notes_a_repeat_and_ends_the_tenth_itself():
+    relay = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")
+    srv = CA.Server(CA.Runpod("fake-runpod-key"), "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
+    off = CA.Relay("http://127.0.0.1:9", server=srv)   # a driven session whose machine is off while idle
+    phone_env = CA.TELEGRAM_ENV
+    try:
+        code, _, _ = relay_call(relay, looping(4))
+        check(code == 200 and NOTE_MARK not in FAKE.messages[-1]["result_text"], "4 repeats: sent on unchanged")
+        code, _, _ = relay_call(relay, looping(5))
+        res = FAKE.messages[-1]["results_list"]
+        check(code == 200 and "5 times in a row" in res[-1] and NOTE_MARK not in res[-2],
+              f"the 5th answer reaches the model with the note, the 4th without: {res[-2:]}")
+        sent_before = len(FAKE.messages)
+        code, kind, text = relay_call(relay, looping(10))
+        ans = json.loads(text)
+        check(code == 200 and len(FAKE.messages) == sent_before and ans["stop_reason"] == "end_turn"
+              and ans["role"] == "assistant" and "stopped a loop" in ans["content"][0]["text"]
+              and "10 times in a row" in ans["content"][0]["text"] and ans["usage"]["input_tokens"] > 0,
+              f"the 10th: the relay answers and ends the turn, nothing reaches the model: {ans}")
+        code, kind, text = relay_call(relay, looping(10), stream=True)
+        events = re.findall(r"^event: (\w+)$", text, re.M)
+        datas = [json.loads(d) for d in re.findall(r"^data: (.+)$", text, re.M)]
+        check(code == 200 and "text/event-stream" in kind and len(FAKE.messages) == sent_before
+              and events == ["message_start", "content_block_start", "content_block_delta", "content_block_stop",
+                             "message_delta", "message_stop"]
+              and [d["type"] for d in datas] == events and datas[4]["delta"]["stop_reason"] == "end_turn"
+              and "stopped a loop" in datas[2]["delta"]["text"], f"and as a stream: {text[:600]}")
+        code, _, _ = relay_call(relay, looping(10) + [{"role": "assistant", "content": [{"type": "text", "text": "x"}]},
+                                                      {"role": "user", "content": "try something else"}])
+        check(code == 200 and len(FAKE.messages) == sent_before + 1, "the owner's next message goes to the model as usual")
+        phone_env.parent.mkdir(parents=True, exist_ok=True)
+        phone_env.write_text(f"TELEGRAM_BOT_TOKEN={STUDIO_TOKEN}\n", encoding="utf-8")
+        from_phone = '<channel source="plugin:telegram:telegram" chat_id="4242" message_id="7" user="z">\nexecute it\n</channel>'
+        FAKE.tg_calls.clear()
+        relay_call(relay, looping(10, first=from_phone))    # a session without the phone: nothing to it
+        relay.phone = CA.phone_note
+        relay_call(relay, looping(10))                      # a chat with no phone messages: nothing either
+        relay_call(relay, looping(10, first=from_phone))
+        # The line goes out just after the answer, so Claude Code never waits on Telegram.
+        notes = lambda: [c for c in FAKE.tg_calls if c["method"] == "sendMessage"]  # noqa: E731
+        wait_for(lambda: notes(), 8)
+        time.sleep(0.5)
+        check(len(notes()) == 1 and str(notes()[0]["chat_id"]) == "4242" and "stopped a loop" in notes()[0]["text"]
+              and "**" not in notes()[0]["text"], f"one plain line, to the chat the owner's last phone message came from, "
+                                                  f"and none without the phone or its messages: {notes()}")
+        code, _, text = relay_call(off, looping(10))
+        check(code == 200 and "stopped a loop" in text and not FAKE.created and srv.pod_id is None,
+              "a loop stopped while the machine is off wakes nothing")
+        events = [json.loads(line).get("event") for line in (CA.STATE / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+        check("loop_note" in events and "loop_stop" in events, "both are in the launcher's log")
+    finally:
+        relay.close()
+        off.close()
+        srv.stop()
+        phone_env.unlink(missing_ok=True)
+
+
+def test_real_claude_code_ends_a_looping_turn():
+    repo = git_repo("loop-repo", {"README.md": "hi\n"})
+    FAKE.script = [("Bash", {"command": "echo same", "description": "check again"})] * 15   # never changes its mind
+    r = drive("keep checking until it changes", repo)
+    out = r.stdout + r.stderr
+    main = [m for m in FAKE.messages if m.get("tools")]
+    check(r.returncode == 0 and len(main) == 10 and main[-1]["results"] == 9,
+          f"ten model calls (the 10th repeat's answer never reached the model): {len(main)} / {out[-800:]}")
+    answers = {a.split("\n\n<system-reminder>")[0] for a in main[-1]["results_list"]}
+    check(answers == {"same"}, f"Claude Code's own answers were identical: {answers}")
+    noted = [m for m in main if NOTE_MARK in m["result_text"]]
+    check(len(noted) == 5 and noted[0]["results"] == 5, "the calls after the 5th to 9th repeat carried the note")
+    check("stopped a loop" in out and "API Error" not in out, f"the turn ended cleanly, saying why: {out[-500:]}")
+    check(FAKE.pods == {}, "the server is deleted")
+
+
 if __name__ == "__main__":
     only = sys.argv[1:]
     for fn in (test_bare_command_and_shortcuts_open_a_session, test_bot_token_file_gets_plain_line_endings,
@@ -2451,6 +2592,7 @@ if __name__ == "__main__":
                test_schemas_llama_cpp_refuses_are_rewritten, test_a_tool_the_server_still_refuses_is_left_out,
                test_saved_model_is_put_back,
                test_any_hugging_face_model_is_sized_from_its_files, test_system_messages_are_folded_into_user_turns,
+               test_a_loop_is_counted_only_when_the_call_and_its_answer_repeat,
                test_pdfs_and_pictures_reach_the_model_server,
                test_relay_turns_pictures_into_a_note_when_the_server_cannot_see,
                test_ask_end_to_end_starts_leases_answers_and_deletes, test_full_market_falls_back_to_the_next_card,
@@ -2475,7 +2617,8 @@ if __name__ == "__main__":
                test_resume_lists_only_alt_chats_and_a_cancelled_pick_starts_nothing,
                test_cli_accepts_resume_and_continue_like_claude, test_idle_server_is_deleted_and_the_next_call_wakes_one,
                test_driven_session_sleeps_when_idle_and_wakes_for_the_same_chat,
-               test_continue_goes_on_with_the_same_chat_on_a_new_server):
+               test_continue_goes_on_with_the_same_chat_on_a_new_server,
+               test_relay_notes_a_repeat_and_ends_the_tenth_itself, test_real_claude_code_ends_a_looping_turn):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)
     SERVER.shutdown()
