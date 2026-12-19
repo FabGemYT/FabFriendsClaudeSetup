@@ -122,6 +122,8 @@ class Fake:
         self.cut_after_start = False  # the next call: the line drops after the answer has started
         self.pod_get_broken = False   # Runpod's API fails every question about one machine (500)
         self.cut_creates = 0          # the next N machine rentals get no answer at all (a reset)
+        self.cut_comments_only = False  # the next streamed answer: keep-alive bytes only, then a reset
+        self.slow_start = 0             # the next streamed answer: this many seconds of keep-alive bytes first
 
 
 FAKE = Fake()
@@ -527,6 +529,7 @@ class Handler(BaseHTTPRequestHandler):
                    for b in m["content"] if isinstance(b, dict) and b.get("type") == "tool_result"]
         with FAKE.lock:
             FAKE.messages.append({"auth": self.headers.get("authorization"), "xkey": self.headers.get("x-api-key"),
+                                  "stream": bool(body.get("stream")), "max_tokens": body.get("max_tokens"),
                                   "model": body.get("model"), "tools": [t.get("name") for t in body.get("tools") or []],
                                   "deferred": [t.get("name") for t in body.get("tools") or [] if t.get("defer_loading")],
                                   "system": sys_text, "results": len(results),
@@ -562,6 +565,22 @@ class Handler(BaseHTTPRequestHandler):
         def ev(name, data):
             self.wfile.write(f"event: {name}\ndata: {json.dumps(data)}\n\n".encode())
 
+        with FAKE.lock:
+            comments_only, FAKE.cut_comments_only = FAKE.cut_comments_only, False
+            slow, FAKE.slow_start = FAKE.slow_start, 0
+        try:
+            for _ in range(int(slow / 0.25)):   # a long re-read: keep-alive bytes only
+                self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
+                time.sleep(0.25)
+        except OSError:
+            return
+        if comments_only:   # still re-reading the chat (keep-alive bytes only) when the line drops
+            for _ in range(2):
+                self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
+                time.sleep(0.2)
+            return self._reset()
         ev("message_start", {"type": "message_start", "message": {"id": mid, "type": "message", "role": "assistant",
            "model": body.get("model"), "content": [], "stop_reason": None, "stop_sequence": None,
            "usage": {**usage, "output_tokens": 1}}})
@@ -957,6 +976,7 @@ def test_lane_args_carry_every_safeguard():
           "the switch that forces tool search off is never passed on, even when inherited")
     check(env["CLAUDE_STREAM_IDLE_TIMEOUT_MS"] == "900000" and env["CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS"] == "300000",
           "a long re-read (pings only, about 9 minutes near 1M) is not cut off; a dead line still is after 5")
+    check(env["API_TIMEOUT_MS"] == "900000", "an answer asked for in one piece is waited for 15 minutes, not 5")
     check(CA.lane_env("http://u", "t", "qwen4", CA.SERVER_MODELS["qwen4"]["ctx"], "server")["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]
           == "1048576", "Claude Code is told the window is 1M")
     # plan 3j
@@ -2698,6 +2718,114 @@ def test_real_claude_code_never_sees_a_drop_the_relay_rode_out():
     check(FAKE.pods == {}, "nothing left running")
 
 
+class SseLines:
+    """A streamed answer as the relay reads it, one line at a time."""
+
+    def __init__(self, text):
+        self.lines = [x.encode() + b"\n" for x in text.split("\n")]
+
+    def readline(self):
+        return self.lines.pop(0) if self.lines else b""
+
+
+def sse(*events):
+    return "\n".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n" for e in events)
+
+
+def test_a_one_piece_answer_is_put_together_like_the_sdk_does():
+    start = {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "qwen4",
+             "content": [], "stop_reason": None, "stop_sequence": None,
+             "usage": {"input_tokens": 120, "output_tokens": 1, "cache_read_input_tokens": 100}}}
+    blocks = [
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Plan it. "}},
+        {"type": "ping"},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Then act."}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Running it "}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "now."}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"command": "ec'}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": 'ho hi", "timeout": 5}'}},
+        {"type": "content_block_stop", "index": 2},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 42}},
+    ]
+    stream = ": keep-alive\n\n" + sse(start, *blocks, {"type": "message_stop"})
+    code, msg = CA.one_piece_answer(SseLines(stream))
+    check(code == 200 and msg == {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "qwen4",
+        "content": [{"type": "thinking", "thinking": "Plan it. Then act.", "signature": "sig"},
+                    {"type": "text", "text": "Running it now."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "echo hi", "timeout": 5}}],
+        "stop_reason": "tool_use", "stop_sequence": None,
+        "usage": {"input_tokens": 120, "output_tokens": 42, "cache_read_input_tokens": 100}}, f"thinking, text and a tool call: {msg}")
+    code, msg = CA.one_piece_answer(SseLines(sse(start, {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})))
+    check(code == 500 and msg == {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}, f"an error event: {code} {msg}")
+    code, _ = CA.one_piece_answer(SseLines(sse({"type": "error", "error": {"type": "invalid_request_error", "message": "x"}})))
+    check(code == 400, "a refused request stays a 400")
+    try:
+        CA.one_piece_answer(SseLines(sse(start, *blocks)))
+        check(False, "a stream cut before message_stop must not pass as an answer")
+    except http.client.IncompleteRead:
+        pass
+
+
+def test_relay_streams_a_one_piece_call_and_hands_it_over_whole():
+    rp = CA.Runpod("fake-runpod-key")
+    srv = CA.Server(rp, "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
+    srv.start()
+    relay = CA.Relay(srv.url, server=srv)
+    saved = CA.RELAY_PAUSE_SEC
+    CA.RELAY_PAUSE_SEC = 0.05
+    try:
+        code, ctype, text = relay_raw(relay, key=srv.key)
+        answer = json.loads(text)
+        direct = json.loads(urllib.request.urlopen(urllib.request.Request(
+            srv.url + "/v1/messages", data=json.dumps({"model": "qwen4", "max_tokens": 16, "messages": [
+                {"role": "user", "content": "hi"}]}).encode(), headers={"content-type": "application/json"}), timeout=30).read())
+        same = lambda m: {k: v for k, v in m.items() if k != "id"}  # noqa: E731
+        check(code == 200 and "application/json" in ctype and FAKE.messages[-2]["stream"] is True
+              and same(answer) == same(direct), f"streamed from the server, handed over whole, the same answer: {answer} | {direct}")
+        check([e.get("status") for e in log_events("one_piece")] == [200], "and logged")
+        calls = FAKE.model_calls
+        FAKE.cut_after_start = True   # the line drops while it comes in: nothing went out yet, so it goes again
+        code, _, text = relay_raw(relay, key=srv.key)
+        check(code == 200 and json.loads(text)["content"][0]["text"] == "pong" and FAKE.model_calls == calls + 2,
+              f"a cut while it comes in is sent again: {code} {FAKE.model_calls - calls}")
+        code, ctype, text = relay_raw(relay, key=srv.key, stream=True)
+        check(code == 200 and "text/event-stream" in ctype and "message_stop" in text and FAKE.messages[-1]["stream"],
+              "a streamed call is passed through as before")
+        FAKE.slow_start = 20   # the owner presses Esc while a long one-piece answer is still on its way
+        s = socket.create_connection(("127.0.0.1", relay.httpd.server_address[1]))
+        body = json.dumps({"model": "qwen4", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}).encode()
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\ncontent-type: application/json\r\n"
+                  + f"authorization: Bearer {srv.key}\r\ncontent-length: {len(body)}\r\n\r\n".encode() + body)
+        check(wait_for(lambda: srv.busy == 1), "it is waiting for the answer")
+        time.sleep(1)
+        s.close()
+        check(wait_for(lambda: srv.busy == 0 and log_events("relay_client_gone"), 6),
+              "Esc: it stops collecting, which closes the line to the server")
+    finally:
+        CA.RELAY_PAUSE_SEC = saved
+        relay.close()
+        srv.stop()
+    check(FAKE.pods == {}, "nothing left running")
+
+
+def test_real_claude_code_re_sent_in_one_piece_gets_its_answer():
+    FAKE.cut_comments_only = True   # 19 Dec: the line dropped while the server was still re-reading the chat
+    r = run_alt("ask", "server", "say pong", extra_env={"CLAUDE_ALT_RELAY_PAUSE_SEC": "0.05"})
+    check(r.returncode == 0 and "pong" in r.stdout, f"the real Claude Code gets its answer: rc {r.returncode} "
+                                                    f"{r.stdout[-400:]!r} {r.stderr[-400:]!r}")
+    asked = [m["stream"] for m in FAKE.messages]
+    check(asked == [True, True] and [e.get("status") for e in log_events("one_piece")] == [200],
+          f"its re-send in one piece reached the server as a stream: {asked} {log_events('one_piece')}")
+    check(FAKE.pods == {}, "nothing left running")
+
+
 def test_a_relay_thread_that_fails_never_prints_over_the_session():
     relay = CA.Relay("http://127.0.0.1:9")
     saved, sys.stderr = sys.stderr, io.StringIO()
@@ -2931,6 +3059,9 @@ if __name__ == "__main__":
                test_relay_rides_out_a_short_drop_before_the_answer_starts,
                test_real_claude_code_never_sees_a_drop_the_relay_rode_out,
                test_a_relay_thread_that_fails_never_prints_over_the_session,
+               test_a_one_piece_answer_is_put_together_like_the_sdk_does,
+               test_relay_streams_a_one_piece_call_and_hands_it_over_whole,
+               test_real_claude_code_re_sent_in_one_piece_gets_its_answer,
                test_driven_session_sleeps_when_idle_and_wakes_for_the_same_chat,
                test_continue_goes_on_with_the_same_chat_on_a_new_server,
                test_relay_notes_a_repeat_and_ends_the_tenth_itself, test_real_claude_code_ends_a_looping_turn):

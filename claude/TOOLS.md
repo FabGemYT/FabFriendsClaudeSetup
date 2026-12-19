@@ -1152,7 +1152,12 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     tokens/s, up to 7.6 minutes at 32,000); Runpod's proxy answers a queued call 524 after 126 s; a
     clean close frees the slot in 0.6 s. Through `ANTHROPIC_BASE_URL` Claude Code waited 5.5 and
     9.7 minutes for headers without sending again, so the 5-minute byte watchdog does not cover that
-    wait and the relay's longest (about 9.1 minutes) fits.
+    wait and the relay's longest (about 9.1 minutes) fits. *One-piece answers (plan 3o):* a stream
+    cut while the server is still re-reading (keep-alive bytes only) makes Claude Code send it again
+    without streaming; Runpod's proxy cuts such an answer at 120 s (524) and Claude Code gives it
+    only 300 s by default. The relay streams every one-piece call from the server and hands over the
+    whole answer (live: 524 at 125.9 s straight, whole at 143.0 s through the relay), and lanes set
+    `API_TIMEOUT_MS=900000`.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served

@@ -34,7 +34,9 @@ deny rules and guard hooks still apply. Web search goes through Exa's free searc
 pictures and PDFs reach the model (plan step 3h). A model that repeats one tool call and gets the
 same answer is told so from the 5th time, and its turn ends at the 10th (plan step 3k). A model call
 the line cuts before its answer starts (a wifi drop) is sent again for up to 7 minutes, and no
-internet never ends the server's lease (19 Dec).
+internet never ends the server's lease (19 Dec). An answer Claude Code asks for in one piece (its
+re-send after a cut) is streamed from the server and handed over whole, since Runpod's proxy cuts
+any answer that sends nothing for 2 minutes (19 Dec).
 Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, no money).
 """
 import argparse
@@ -1301,6 +1303,70 @@ def send_text_answer(h, body, text, size):
         pass
 
 
+def one_piece_answer(resp, gone=None):
+    """A streamed answer put together into the one-piece answer Claude Code asked for, the way
+    Anthropic's SDK puts a stream together. (status, body): 200 and the message at message_stop, or
+    the error an error event carries; (None, None) when gone() says Claude Code stopped waiting
+    (asked every 2 s, as nothing is written to it until the end). Raises IncompleteRead when the
+    stream ends before message_stop: a cut line, and as nothing went out yet the relay may send
+    the call again.
+    19 Dec: after a line is cut while the server is still re-reading the chat (only keep-alive
+    bytes so far), Claude Code re-sends without streaming, and Runpod's proxy cuts an answer that
+    sends nothing for 120 s (524), which a long answer, written whole before it is sent, always is."""
+    message, blocks, tool_json = None, [], {}
+    ask_at = time.time() + 2
+    while True:
+        if gone and time.time() >= ask_at:
+            if gone():
+                return None, None
+            ask_at = time.time() + 2
+        line = resp.readline()
+        if not line:
+            raise http.client.IncompleteRead(b"")
+        line = line.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue   # event names, keep-alive comments, blank lines
+        try:
+            event = json.loads(line[5:])
+        except ValueError:
+            continue
+        kind = event.get("type")
+        i = event.get("index")
+        block = blocks[i] if isinstance(i, int) and 0 <= i < len(blocks) else None
+        if kind == "message_start":
+            message = dict(event.get("message") or {}, content=blocks)
+        elif kind == "content_block_start":
+            blocks.append(dict(event.get("content_block") or {}))
+        elif kind == "content_block_delta" and block is not None:
+            delta = event.get("delta") or {}
+            step = delta.get("type")
+            if step == "text_delta":
+                block["text"] = block.get("text", "") + delta.get("text", "")
+            elif step == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
+            elif step == "signature_delta":
+                block["signature"] = delta.get("signature", "")
+            elif step == "input_json_delta":
+                tool_json[i] = tool_json.get(i, "") + delta.get("partial_json", "")
+        elif kind == "content_block_stop" and block is not None and tool_json.get(i, "").strip():
+            try:
+                block["input"] = json.loads(tool_json[i])
+            except ValueError:
+                log("one_piece_bad_tool_input", chars=len(tool_json[i]))
+        elif kind == "message_delta" and message is not None:
+            delta = event.get("delta") or {}
+            message.update({k: delta[k] for k in ("stop_reason", "stop_sequence") if k in delta})
+            usage = {k: v for k, v in (event.get("usage") or {}).items() if v is not None}
+            message["usage"] = {**(message.get("usage") or {}), **usage}
+        elif kind == "message_stop":
+            if message is None:
+                raise http.client.IncompleteRead(b"")
+            return 200, message
+        elif kind == "error":
+            error = event.get("error") or {}
+            return (400 if error.get("type") == "invalid_request_error" else 500), {"type": "error", "error": error}
+
+
 def adapt_request(body, dropped=frozenset(), images=True):
     """What the relay changes in a /v1/messages body so an open model server takes it:
     - tool search answered here, as Anthropic's server would: a tool marked defer_loading goes up
@@ -1381,7 +1447,9 @@ class Relay:
     machine is off while idle, and the next model call wakes it first (Server.ensure, plan 3j). A
     model stuck repeating one tool call is told from the 5th repeat and stopped at the 10th (plan 3k).
     A model call that cannot reach the server, or that Runpod's proxy gave up on (524), goes again
-    while nothing of the answer has gone out, for up to RELAY_RETRY_SEC (19 Dec)."""
+    while nothing of the answer has gone out, for up to RELAY_RETRY_SEC (19 Dec). A model call that
+    asks for its answer in one piece is streamed from the server and handed over whole
+    (one_piece_answer), so a cut while it comes in is sent again too."""
 
     def __init__(self, upstream, images=True, server=None):
         self.upstream = upstream.rstrip("/")
@@ -1481,10 +1549,14 @@ class Relay:
         t0 = getattr(h, "arrived", None) or time.time()
         model_call = isinstance(body, dict) and h.path.split("?")[0] == "/v1/messages"
         until = t0 + RELAY_RETRY_SEC if model_call else 0   # 0: a token count or the like fails at once
+        one_piece = model_call and not body.get("stream")   # Claude Code's re-send without streaming, or a side call
         resends = tries = 0
         while True:
             if isinstance(body, dict):
-                data = json.dumps(adapt_request(body, self.dropped, self.images)).encode()
+                req = adapt_request(body, self.dropped, self.images)
+                if one_piece:
+                    req["stream"] = True   # the server streams it; Claude Code still gets it whole
+                data = json.dumps(req).encode()
             if data is not None:
                 headers["Content-Length"] = str(len(data))
             conn = (http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection)(netloc, timeout=900)
@@ -1495,6 +1567,22 @@ class Relay:
                     tries += 1
                     continue
                 stream = "text/event-stream" in (resp.getheader("content-type") or "")
+                if one_piece and stream:
+                    status, answer = one_piece_answer(resp, lambda: client_gone(h))   # a cut raises: sent again below
+                    if answer is None:   # Esc, or Claude Code's own timeout: the server stops when this line closes
+                        log("relay_client_gone", tries=tries)
+                        return
+                    payload = json.dumps(answer).encode()
+                    if tries:
+                        log("relay_recovered", tries=tries, status=status, seconds=round(time.time() - t0, 1))
+                    log("one_piece", status=status, tries=tries, seconds=round(time.time() - t0, 1))
+                    sent = True
+                    h.send_response(status)
+                    h.send_header("content-type", "application/json")
+                    h.send_header("Content-Length", str(len(payload)))
+                    h.end_headers()
+                    h.wfile.write(payload)
+                    return
                 payload = None if stream else resp.read()
                 if payload is not None and resp.status >= 400 and isinstance(body, dict) and resends < 2:
                     bad = schema_error_tools(payload, json.loads(data)) - self.dropped
@@ -1597,6 +1685,13 @@ def lane_env(base_url, token, model, ctx, route):
         # end a pings-only stream after about 10 minutes (docs, "Streaming idle watchdogs"); give
         # it 15. A dead connection still ends after 5 minutes without any bytes.
         "CLAUDE_STREAM_IDLE_TIMEOUT_MS": "900000", "CLAUDE_BYTE_STREAM_IDLE_TIMEOUT_MS": "300000",
+        # An answer Claude Code asks for in one piece (its re-send after a cut, 19 Dec) arrives only
+        # when it is whole: Qwen's longest, 32,000 tokens, takes about 7.6 minutes, and Claude Code
+        # gives such a request 5 minutes unless API_TIMEOUT_MS is set (docs, errors "How long a
+        # non-streaming attempt waits"), then sends it again, and again (measured: it gave up at
+        # 303.8 s and sent again; with this set it waited 330 s for the answer). 15 minutes, the same
+        # as the body idle timeout above; a streamed request waits for its headers up to this too.
+        "API_TIMEOUT_MS": "900000",
         "CLAUDE_ALT_ROUTE": route,
     })
     return env
