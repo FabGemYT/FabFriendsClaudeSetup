@@ -36,7 +36,9 @@ same answer is told so from the 5th time, and its turn ends at the 10th (plan st
 the line cuts before its answer starts (a wifi drop) is sent again for up to 7 minutes, and no
 internet never ends the server's lease (19 Dec). An answer Claude Code asks for in one piece (its
 re-send after a cut) is streamed from the server and handed over whole, since Runpod's proxy cuts
-any answer that sends nothing for 2 minutes (19 Dec).
+any answer that sends nothing for 2 minutes (19 Dec). A thought that starts repeating itself is
+ended within seconds and the model goes on to act, and the owner's phone hears when a task the owner sent from it
+stops without a reply, plus a progress line every 30 minutes while it runs (plan step 3p).
 Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, no money).
 """
 import argparse
@@ -62,6 +64,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -121,6 +124,31 @@ RELAY_PAUSE_SEC = float(os.environ.get("CLAUDE_ALT_RELAY_PAUSE_SEC", "1"))
 RELAY_PAUSE_MAX = 15
 RETRY_STATUSES = (524,)
 TELEGRAM_API = os.environ.get("CLAUDE_ALT_TELEGRAM_API", "https://api.telegram.org")
+# Thinking loops (plan 3p, 19 Dec): 19 of that day's answers got stuck writing one 4-character
+# pattern of symbols over and over inside the thinking, each until Claude Code's answer limit (7 or
+# 30 minutes); the answer was then thrown away and tried again from the same place, about 4.5 of 6
+# hours. The relay watches every thought as it streams in: the LOOP_SEEN-th time the same
+# LOOP_WINDOW characters come back, it asks llama.cpp to end that thought (reasoning_end), and the
+# model writes THINK_STOP_LINE and acts, in the same answer. Replayed on all 734 thoughts of that
+# chat: 19 of 19 caught after a median of 1,260 characters (about 5 s), none of the 715 healthy ones
+# touched (the longest 37,246 characters). Gemini CLI's content rule (loopDetectionService.ts) caught
+# the 19 too, but cut 2 healthy ones. Windows start every LOOP_STEP characters, so they line up only
+# on text that repeats back to back; checked at every character, the same rule also cut 4 healthy
+# thoughts that quoted one long passage three times.
+LOOP_WINDOW, LOOP_STEP, LOOP_SEEN = 200, 25, 3
+# And the server ends any thought at THINK_BUDGET tokens the same way (llama.cpp's
+# --reasoning-budget; the longest healthy thought was about 10,000 tokens). The line is Qwen's own,
+# from its thinking-budget guide; no line break in it, so it passes unchanged through every start.
+THINK_BUDGET = 16384
+THINK_STOP_LINE = " Considering the limited time by the user, I have to give the solution based on the thinking directly now."
+# The owner's phone hears how a task the owner sent from it is going (plan 3p): the model is told to post a line
+# every five minutes and posted none in six hours. When the turn ends without a reply to the phone,
+# STOP_GRACE_SEC after its last answer (Claude Code's own retries and follow-ups come within
+# seconds), the phone gets the model's last words or what stopped it; while it runs, a progress line
+# every PROGRESS_SEC.
+STOP_GRACE_SEC = float(os.environ.get("CLAUDE_ALT_STOP_GRACE_SEC", "120"))
+PROGRESS_SEC = float(os.environ.get("CLAUDE_ALT_PROGRESS_SEC", "1800"))
+WATCH_SEC = float(os.environ.get("CLAUDE_ALT_WATCH_SEC", "10"))
 
 # Server models. ctx is the context the server allocates; VRAM sums: weights + KV cache (q8_0) + ~2 GB.
 # Qwen 3.8 27B has 16 full-attention layers of 64 (the rest are linear), so its KV cache is small:
@@ -471,6 +499,7 @@ def pod_body(alias, spec, gpu, api_key):
     args = ["-hf", spec["hf"], *vision, "--alias", alias, "-c", str(spec["ctx"]), "-ngl", "99", "-fa", "on",
             "--cache-type-k", spec.get("cache_k", "q8_0"), "--cache-type-v", spec.get("cache_v", "q8_0"),
             "-np", "2", "--kv-unified", "--jinja",
+            "--reasoning-budget", str(THINK_BUDGET), "--reasoning-budget-message", THINK_STOP_LINE,
             "--port", str(PORT), "--host", "0.0.0.0"] + list(spec.get("extra", []))
     if spec.get("hf_file"):
         args[2:2] = ["-hff", spec["hf_file"]]   # an exact file beats a quant tag that matches several
@@ -1007,6 +1036,71 @@ def phone_note(chat, why, size):
     telegram_send(chat, text)
 
 
+CHANNEL_TAG = re.compile(r'<channel source="plugin:telegram[^"]*"[^>]*>')
+# What the owner's phone's progress line calls each kind of step, and the model's own reply to the phone.
+TOOL_KINDS = {"Bash": "command", "PowerShell": "command", "Edit": "edit", "MultiEdit": "edit", "Write": "edit",
+              "NotebookEdit": "edit", "Read": "read", "Grep": "search", "Glob": "search", "WebFetch": "web page",
+              SEARCH_TOOL: "web search"}
+PHONE_REPLY = re.compile(r"^mcp__plugin_telegram_.*__reply$")
+FINAL_KEEP = 3500   # characters of its last words in one Telegram message (its limit is 4,096)
+
+
+def phone_message(msgs):
+    """(chat, message id) of a message from the owner's phone in the newest user message of a call, or None:
+    a task the owner sends from the phone starts there (plan 3p). One further up the chat is an old one,
+    and a message typed at the laptop has no tag, so neither starts anything."""
+    for m in reversed(msgs or []):
+        if not (isinstance(m, dict) and m.get("role") == "user"):
+            continue
+        for b in reversed(_blocks(m.get("content"))):
+            tag = CHANNEL_TAG.search(b.get("text") or "") if b.get("type") == "text" else None
+            chat = re.search(r'chat_id="(-?\d+)"', tag.group(0)) if tag else None
+            if chat:
+                mid = re.search(r'message_id="([^"]+)"', tag.group(0))
+                return chat.group(1), mid.group(1) if mid else hashlib.sha1(b["text"].encode()).hexdigest()[:12]
+        return None
+    return None
+
+
+def _span(secs):
+    mins = max(1, round(secs / 60))
+    return f"{mins // 60}h {mins % 60:02d}m" if mins >= 60 else f"{mins} min"
+
+
+def _count(n, noun):
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}{'es' if noun.endswith('ch') else 's'}"
+
+
+def stop_line(t):
+    """What the owner's phone gets when the turn of a task the owner sent from it ended without a reply (plan 3p)."""
+    if t["stop"] in ("end_turn", "stop_sequence"):
+        words = (t["final"] or "").strip()
+        if len(words) > FINAL_KEEP:
+            words = words[:FINAL_KEEP].rstrip() + " …"
+        return ("✅ Alt finished, but it did not reply here. Its last message:\n\n" + words if words else
+                "✅ Alt finished, but it did not reply here and left no last message. The laptop window has the details.")
+    why = ("its answer ran past the length limit and Claude Code gave up on it" if t["stop"] == "max_tokens"
+           else t["why"] or "something went wrong")
+    return (f"⚠️ Alt stopped: {why}. Reply here, for example \"continue\", to carry on. The server switches off "
+            f"after {IDLE_MIN:g} idle minutes and comes back with your reply.")
+
+
+def progress_line(t, now, busy_for):
+    """What the owner's phone gets every PROGRESS_SEC while a task the owner sent from it runs (plan 3p)."""
+    kinds = ", ".join(_count(c, k) for k, c in t["steps"].most_common())
+    since = "since your message" if t["line_at"] == t["since"] else "since the last update"
+    lines = [f"⏳ Alt is still working on your message ({_span(now - t['since'])} so far).",
+             f"• {_count(sum(t['steps'].values()), 'step')} {since}" + (f": {kinds}" if kinds else "")]
+    if t["cuts"]:
+        lines.append(f"• {_count(t['cuts'], 'stuck thought')} cut short")
+    if busy_for >= 300:
+        lines.append(f"• One step has been running for {_span(busy_for)}")
+    note = " ".join(t["note"].split())
+    if note:
+        lines.append("• Its latest note: " + (note[:200].rstrip() + " …" if len(note) > 200 else note))
+    return "\n".join(lines)
+
+
 def fold_system_messages(body):
     """Claude Code sends role:"system" messages in the middle of a conversation (reminders, the
     environment). Many open models' chat templates refuse that: Qwen 3.x raises "System message must
@@ -1303,13 +1397,13 @@ def send_text_answer(h, body, text, size):
         pass
 
 
-def one_piece_answer(resp, gone=None):
+def one_piece_answer(resp, gone=None, watch=None):
     """A streamed answer put together into the one-piece answer Claude Code asked for, the way
     Anthropic's SDK puts a stream together. (status, body): 200 and the message at message_stop, or
     the error an error event carries; (None, None) when gone() says Claude Code stopped waiting
     (asked every 2 s, as nothing is written to it until the end). Raises IncompleteRead when the
     stream ends before message_stop: a cut line, and as nothing went out yet the relay may send
-    the call again.
+    the call again. watch(event) sees each event as it comes (plan 3p).
     19 Dec: after a line is cut while the server is still re-reading the chat (only keep-alive
     bytes so far), Claude Code re-sends without streaming, and Runpod's proxy cuts an answer that
     sends nothing for 120 s (524), which a long answer, written whole before it is sent, always is."""
@@ -1330,6 +1424,10 @@ def one_piece_answer(resp, gone=None):
             event = json.loads(line[5:])
         except ValueError:
             continue
+        if not isinstance(event, dict):
+            continue
+        if watch:
+            watch(event)
         kind = event.get("type")
         i = event.get("index")
         block = blocks[i] if isinstance(i, int) and 0 <= i < len(blocks) else None
@@ -1365,6 +1463,68 @@ def one_piece_answer(resp, gone=None):
         elif kind == "error":
             error = event.get("error") or {}
             return (400 if error.get("type") == "invalid_request_error" else 500), {"type": "error", "error": error}
+
+
+class ThinkWatch:
+    """A thought stuck repeating itself (plan 3p): feed() is True once the same LOOP_WINDOW
+    characters have come back LOOP_SEEN times, looked at every LOOP_STEP characters as they stream."""
+
+    def __init__(self):
+        self.text, self.at, self.seen, self.fired = "", 0, {}, False
+
+    def feed(self, chunk):
+        if self.fired or not chunk:
+            return False
+        self.text += chunk
+        while self.at + LOOP_WINDOW <= len(self.text):
+            window = self.text[self.at:self.at + LOOP_WINDOW]
+            self.seen[window] = self.seen.get(window, 0) + 1
+            if self.seen[window] >= LOOP_SEEN:
+                self.fired = True
+                return True
+            self.at += LOOP_STEP
+        return False
+
+
+class AnswerWatch:
+    """One answer as it passes through the relay (plan 3p): its id, its thinking (watched for a
+    loop), the tools it calls, its words and how it ended. event() is True the moment the thinking
+    is found stuck."""
+
+    def __init__(self):
+        self.id = self.stop = self.error = None
+        self.tools, self.text, self.cut = [], "", False
+        self.think = ThinkWatch()
+
+    def event(self, ev):
+        kind = ev.get("type") if isinstance(ev, dict) else None
+        if kind == "message_start":
+            self.id = (ev.get("message") or {}).get("id")
+        elif kind == "content_block_start":
+            block = ev.get("content_block") or {}
+            if block.get("type") == "tool_use":
+                self.tools.append(str(block.get("name") or ""))
+        elif kind == "content_block_delta":
+            delta = ev.get("delta") or {}
+            if delta.get("type") == "thinking_delta":
+                return self.think.feed(delta.get("thinking") or "")
+            if delta.get("type") == "text_delta" and len(self.text) <= FINAL_KEEP:
+                self.text += delta.get("text") or ""
+        elif kind == "message_delta":
+            self.stop = (ev.get("delta") or {}).get("stop_reason") or self.stop
+        elif kind == "error":
+            self.stop, self.error = "error", str((ev.get("error") or {}).get("message") or "")[:200]
+        return False
+
+    def line(self, raw):
+        """The same for one line of the stream, as it is passed on to Claude Code."""
+        text = raw.decode("utf-8", "replace").strip()
+        if not text.startswith("data:"):
+            return False
+        try:
+            return self.event(json.loads(text[5:]))
+        except ValueError:
+            return False
 
 
 def adapt_request(body, dropped=frozenset(), images=True):
@@ -1449,7 +1609,9 @@ class Relay:
     A model call that cannot reach the server, or that Runpod's proxy gave up on (524), goes again
     while nothing of the answer has gone out, for up to RELAY_RETRY_SEC (19 Dec). A model call that
     asks for its answer in one piece is streamed from the server and handed over whole
-    (one_piece_answer), so a cut while it comes in is sent again too."""
+    (one_piece_answer), so a cut while it comes in is sent again too. A thought stuck repeating
+    itself is ended by the server at the relay's word (end_thought), and a task the owner sent from the owner's
+    phone is reported to it when it stops and every PROGRESS_SEC while it runs (plan 3p)."""
 
     def __init__(self, upstream, images=True, server=None):
         self.upstream = upstream.rstrip("/")
@@ -1457,6 +1619,11 @@ class Relay:
         self.phone = None         # phone(chat, why, size): a line to the owner's phone about a start
         self.dropped = set()
         self.images = images      # False: the server cannot see, so pictures go as a note
+        self.task = None          # the task the owner's newest phone message started (task_call), plan 3p
+        self.calls = 0            # main-conversation model calls on their way
+        self.call_at = 0.0        # when the newest of them began
+        self.tlock = threading.Lock()
+        self._quit = threading.Event()
         relay = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1481,6 +1648,7 @@ class Relay:
         self.httpd.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self._watch, daemon=True).start()
 
     def forward(self, h, data):
         h.arrived = time.time()   # RELAY_RETRY_SEC counts from here, a wake included
@@ -1493,19 +1661,130 @@ class Relay:
                 pass
             if isinstance(body, dict) and self.stop_loop(h, body, len(data)):
                 return
-        if srv is None:
-            return self._send(h, data, self.upstream, body)
-        if not (h.command == "POST" and h.path.split("?")[0] == "/v1/messages"):
-            if not srv.pod_id:   # off while idle: a token count or the like never wakes it
-                return send_error(h, 404, "not_found_error", "claude-alt: the model server is off while idle.")
-            return self._send(h, data, srv.url)
-        url, problem = srv.ensure((lambda why: self.tell_phone(data, why)) if self.phone else None)
-        if problem:
-            return send_error(h, 503, "api_error", problem)
+        tracked = self.task_call(body)
         try:
-            return self._send(h, data, url, body)
+            if srv is None:
+                return self._send(h, data, self.upstream, body)
+            if not (h.command == "POST" and h.path.split("?")[0] == "/v1/messages"):
+                if not srv.pod_id:   # off while idle: a token count or the like never wakes it
+                    return send_error(h, 404, "not_found_error", "claude-alt: the model server is off while idle.")
+                return self._send(h, data, srv.url)
+            url, problem = srv.ensure((lambda why: self.tell_phone(data, why, h)) if self.phone else None)
+            if problem:
+                h.failed = "its server could not start"
+                return send_error(h, 503, "api_error", problem)
+            try:
+                return self._send(h, data, url, body)
+            finally:
+                srv.done()
         finally:
-            srv.done()
+            if tracked:
+                self.task_answer(h)
+            answer = getattr(h, "answer", None)
+            if answer is not None and answer.stop == "max_tokens":
+                # sizes only: how much was thinking and how much words. All 19 loops of 19 Dec were
+                # thinking; asked to repeat a symbol, the model once did it in its words instead (plan 3p)
+                log("answer_limit", thought=len(answer.think.text), words=len(answer.text), cut=answer.cut)
+
+    # -- the owner's phone hears how a task the owner sent from it goes (plan 3p)
+    def task_call(self, body):
+        """A model call of the main conversation (the one that offers tools; Claude Code's side calls
+        offer none) begins: counted, and a new message from the owner's phone in it starts a task to report
+        on. False for every other call."""
+        if not (isinstance(body, dict) and body.get("tools")):
+            return False
+        hit = phone_message(body.get("messages"))
+        with self.tlock:
+            self.calls += 1
+            self.call_at = now = time.time()
+            if hit and (self.task is None or self.task["msg"] != hit[1]):
+                self.task = {"chat": hit[0], "msg": hit[1], "since": now, "line_at": now, "reply_at": None,
+                             "steps": Counter(), "cuts": 0, "note": "", "final": "", "since_reply": None,
+                             "end": None, "stop": None, "why": None, "done": False}
+        return True
+
+    def task_answer(self, h):
+        """A main-conversation call ended: what its answer did goes into the task. A call with no
+        answer and no error (Esc, or a line cut mid-answer that Claude Code sends again) sets no end."""
+        answer, failed = getattr(h, "answer", None), getattr(h, "failed", None)
+        with self.tlock:
+            self.calls -= 1
+            t = self.task
+            if not t or t["done"]:
+                return
+            t["end"] = time.time()
+            if answer is not None and answer.stop:
+                t["stop"], t["why"] = answer.stop, ("its server reported an error" if answer.stop == "error" else None)
+                for name in answer.tools:
+                    if not PHONE_REPLY.match(name):
+                        t["steps"][TOOL_KINDS.get(name, "other step")] += 1
+                if any(PHONE_REPLY.match(name) for name in answer.tools):
+                    t["reply_at"], t["since_reply"] = t["end"], 0   # answers since its last reply to the phone
+                elif t["since_reply"] is not None:
+                    t["since_reply"] += 1
+                t["cuts"] += answer.cut
+                if answer.text.strip():
+                    t["note"] = answer.text
+                t["final"] = answer.text.strip() or t["note"]
+            elif failed:
+                t["stop"], t["why"] = "error", failed
+                t["done"] = bool(getattr(h, "told", False))   # the phone already heard why (tell_phone)
+            else:
+                t["stop"] = None
+
+    def _watch(self):
+        while not self._quit.wait(WATCH_SEC):
+            try:
+                self.check_task()
+            except Exception as e:  # noqa: BLE001  a surprise here must never end the watch
+                log("phone_watch_error", error=f"{type(e).__name__}: {e}"[:300])
+
+    def check_task(self):
+        """The line a task needs now, if any. Its turn has ended when no call is on its way and its last
+        answer, which was not a tool call, is STOP_GRACE_SEC old: then one line, unless the model's own
+        reply to the phone was its last step. While it runs: a progress line every PROGRESS_SEC, counted
+        from the last line or the model's own last reply."""
+        now = time.time()
+        with self.tlock:
+            t = self.task
+            if not t or t["done"] or not self.phone:
+                return
+            text = kind = None
+            if not self.calls and t["end"] and t["stop"] not in (None, "tool_use") and now - t["end"] >= STOP_GRACE_SEC:
+                t["done"] = True
+                replied = t["since_reply"] is not None and t["since_reply"] <= 1   # its reply, then at most a closing word
+                if not (t["stop"] in ("end_turn", "stop_sequence") and replied):
+                    text, kind = stop_line(t), "stop"
+            elif (self.calls or t["stop"] == "tool_use") and now - max(t["line_at"], t["reply_at"] or 0) >= PROGRESS_SEC:
+                busy_for = now - (self.call_at if self.calls else t["end"] or now)
+                text, kind = progress_line(t, now, busy_for), "progress"
+                t["line_at"], t["steps"], t["cuts"] = now, Counter(), 0
+            chat = t["chat"]
+        if text:
+            log("phone_line", kind=kind, sent=telegram_send(chat, text))
+
+    def end_thought(self, scheme, netloc, prefix, headers, answer):
+        """Ask llama.cpp to end a thought stuck repeating itself: it writes THINK_STOP_LINE and the end
+        of the thought, and the model goes on to its answer in the same stream. The call needs the
+        answer's id (its message_start) and the session key; it runs beside the stream, which goes on
+        reaching Claude Code meanwhile."""
+        answer.cut = True
+        keep = {k: v for k, v in headers.items() if k.lower() in ("authorization", "x-api-key")}
+
+        def go():
+            ok = False
+            try:
+                conn = (http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection)(netloc, timeout=30)
+                data = json.dumps({"id": answer.id or "", "action": "reasoning_end"}).encode()
+                conn.request("POST", prefix + "/v1/chat/completions/control", body=data,
+                             headers={**keep, "Content-Type": "application/json", "User-Agent": "claude-alt"})
+                r = conn.getresponse()
+                ok = r.status == 200 and json.loads(r.read() or b"{}").get("success") is True
+                conn.close()
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
+            log("thinking_loop_cut", chars=len(answer.think.text), ok=ok)
+        threading.Thread(target=go, daemon=True).start()
 
     def stop_loop(self, h, body, size):
         """At the LOOP_STOP_AT-th identical tool call with the same answer, end the turn here: nothing
@@ -1523,9 +1802,12 @@ class Relay:
             telegram_send(chat, f"⏸️ Alt stopped a loop: it made the same call {len(run)} times in a row and got the "
                                 "same answer every time, so it stopped instead of going on. Nothing else changed. "
                                 f"Reply here to continue. The server switches off after {IDLE_MIN:g} idle minutes.")
+            with self.tlock:
+                if self.task:
+                    self.task["done"] = True   # this was its stop line
         return True
 
-    def tell_phone(self, data, why):
+    def tell_phone(self, data, why, h=None):
         """When the call that wakes the server answers a message from the owner's phone, tell the phone."""
         try:
             chat = phone_chat(json.loads(data))
@@ -1533,6 +1815,8 @@ class Relay:
             return
         if chat:
             self.phone(chat, why, len(data))
+            if h is not None and why:
+                h.told = True
 
     def _send(self, h, data, base, body=None):
         u = urllib.parse.urlsplit(base)
@@ -1552,10 +1836,17 @@ class Relay:
         one_piece = model_call and not body.get("stream")   # Claude Code's re-send without streaming, or a side call
         resends = tries = 0
         while True:
+            watch = h.answer = AnswerWatch() if model_call else None   # each try is a new answer (plan 3p)
+
+            def seen(event, watch=watch):
+                if watch is not None and watch.event(event):
+                    self.end_thought(scheme, netloc, prefix, headers, watch)
             if isinstance(body, dict):
                 req = adapt_request(body, self.dropped, self.images)
                 if one_piece:
                     req["stream"] = True   # the server streams it; Claude Code still gets it whole
+                if model_call:   # a running thought can be ended only when its call arms that (plan 3p)
+                    req["extra_params"] = {**(req.get("extra_params") or {}), "reasoning_control": True}
                 data = json.dumps(req).encode()
             if data is not None:
                 headers["Content-Length"] = str(len(data))
@@ -1568,7 +1859,7 @@ class Relay:
                     continue
                 stream = "text/event-stream" in (resp.getheader("content-type") or "")
                 if one_piece and stream:
-                    status, answer = one_piece_answer(resp, lambda: client_gone(h))   # a cut raises: sent again below
+                    status, answer = one_piece_answer(resp, lambda: client_gone(h), seen)   # a cut raises: sent again below
                     if answer is None:   # Esc, or Claude Code's own timeout: the server stops when this line closes
                         log("relay_client_gone", tries=tries)
                         return
@@ -1598,6 +1889,9 @@ class Relay:
                         continue
                 if tries:
                     log("relay_recovered", tries=tries, status=resp.status, seconds=round(time.time() - t0, 1))
+                if model_call and payload is not None and resp.status >= 400:
+                    h.failed = (f"its server did not answer in time (HTTP {resp.status})" if resp.status in RETRY_STATUSES
+                                else f"its server answered with an error (HTTP {resp.status})")
                 sent = True   # from here Claude Code has the start of the answer: never send it again
                 h.send_response(resp.status)
                 for k, v in resp.getheaders():
@@ -1615,6 +1909,8 @@ class Relay:
                             break
                         h.wfile.write(line)
                         h.wfile.flush()
+                        if watch is not None and watch.line(line):
+                            self.end_thought(scheme, netloc, prefix, headers, watch)
                 return
             except (OSError, http.client.HTTPException, ValueError) as e:
                 log("relay_error", error=str(e)[:200])
@@ -1623,6 +1919,8 @@ class Relay:
                     continue
                 if not sent:
                     waited = f" for {(time.time() - t0) / 60:.0f} min" if tries else ""
+                    if model_call:
+                        h.failed = f"it could not reach its server{waited}"
                     try:
                         msg = json.dumps({"type": "error", "error": {"type": "api_error",
                                           "message": f"claude-alt relay could not reach the model server{waited}: {e}"}}).encode()
@@ -1658,6 +1956,7 @@ class Relay:
         return False
 
     def close(self):
+        self._quit.set()
         self.httpd.shutdown()
         self.httpd.server_close()
 

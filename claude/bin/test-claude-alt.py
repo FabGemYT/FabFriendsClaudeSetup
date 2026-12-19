@@ -124,6 +124,13 @@ class Fake:
         self.cut_creates = 0          # the next N machine rentals get no answer at all (a reset)
         self.cut_comments_only = False  # the next streamed answer: keep-alive bytes only, then a reset
         self.slow_start = 0             # the next streamed answer: this many seconds of keep-alive bytes first
+        # thinking loops and the owner's phone (plan 3p): main-conversation answers that think first
+        self.think_loop = 0         # the next N think, then repeat one 4-character pattern until the thought is ended
+        self.think_text = ""        # healthy thinking every answer carries first, when set
+        self.limit_answers = 0      # the next N are thinking only and stop at the answer limit (max_tokens)
+        self.controls = []          # every /v1/chat/completions/control call: id, action, key
+        self.looping = set()        # answer ids stuck right now
+        self.ended = set()          # answer ids whose thought the relay ended
 
 
 FAKE = Fake()
@@ -474,6 +481,14 @@ class Handler(BaseHTTPRequestHandler):
                 FAKE.rented.add(pid)
                 FAKE.created.append(body)
                 return self._send(201, pod)
+        if re.match(r"^/proxy/[^/]+/v1/chat/completions/control$", p):   # llama.cpp's way to end a running thought
+            with FAKE.lock:
+                FAKE.controls.append({"id": body.get("id"), "action": body.get("action"),
+                                      "auth": self.headers.get("authorization")})
+                live = body.get("action") == "reasoning_end" and body.get("id") in FAKE.looping
+                if live:
+                    FAKE.ended.add(body["id"])
+            return self._send(200, {"success": True} if live else {"success": False, "message": "no active completion for this id"})
         if re.match(r"^/proxy/[^/]+/v1/messages", p):
             with FAKE.lock:
                 FAKE.model_calls += 1
@@ -539,7 +554,8 @@ class Handler(BaseHTTPRequestHandler):
                                   "images": json.dumps(msgs).count('"type": "image"'),
                                   "last": text_of((msgs[-1] if msgs else {}).get("content"))[:160],
                                   "pod": re.match(r"^/proxy/([^/-]+)", self.path).group(1),
-                                  "convo": " ".join(text_of(m.get("content")) for m in msgs)})
+                                  "convo": " ".join(text_of(m.get("content")) for m in msgs),
+                                  "extra": body.get("extra_params"), "at": time.time()})
             # Only the main conversation (it offers tools) follows the script; Claude Code's side
             # requests (titles, summaries) carry no tools and always get plain text.
             scripted = bool(body.get("tools")) and len(results) < len(FAKE.script)
@@ -590,15 +606,62 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             time.sleep(0.3)
             return self._reset()
+        with FAKE.lock:
+            main = bool(body.get("tools"))
+            loop, limit = main and FAKE.think_loop > 0, main and FAKE.limit_answers > 0
+            FAKE.think_loop -= loop
+            FAKE.limit_answers -= limit
+            think = FAKE.think_text if main else ""
+            if loop:
+                FAKE.looping.add(mid)
+        at = 0
+        if loop or limit or think:   # a thinking block first, as Qwen writes one
+
+            def thought(text):
+                ev("content_block_delta", {"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "thinking_delta", "thinking": text}})
+            ev("content_block_start", {"type": "content_block_start", "index": 0,
+               "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
+            for i in range(0, len(think), 120):
+                thought(think[i:i + 120])
+            if loop:   # stuck on one 4-character pattern, as on 19 Dec, until the relay has the thought ended
+                ended = False
+                try:
+                    for _ in range(3000):   # about 120,000 characters when nothing ends it
+                        thought("→ .." * 10)
+                        self.wfile.flush()
+                        with FAKE.lock:
+                            ended = mid in FAKE.ended
+                        if ended:
+                            break
+                        time.sleep(0.002)
+                except OSError:
+                    return
+                finally:
+                    with FAKE.lock:
+                        FAKE.looping.discard(mid)
+                if ended:
+                    thought(CA.THINK_STOP_LINE)   # what llama.cpp writes before it ends the thought
+                limit = limit or not ended
+            if limit:
+                thought("Still working it out")
+            ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+            at = 1
+        if limit:   # the answer limit came first: thinking only, as on 19 Dec
+            ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "max_tokens", "stop_sequence": None},
+               "usage": {"output_tokens": 32000}})
+            ev("message_stop", {"type": "message_stop"})
+            self.wfile.flush()
+            return
         if block["type"] == "tool_use":
-            ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {
+            ev("content_block_start", {"type": "content_block_start", "index": at, "content_block": {
                "type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}})
-            ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {
+            ev("content_block_delta", {"type": "content_block_delta", "index": at, "delta": {
                "type": "input_json_delta", "partial_json": json.dumps(block["input"])}})
         else:
-            ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
-            ev("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": block["text"]}})
-        ev("content_block_stop", {"type": "content_block_stop", "index": 0})
+            ev("content_block_start", {"type": "content_block_start", "index": at, "content_block": {"type": "text", "text": ""}})
+            ev("content_block_delta", {"type": "content_block_delta", "index": at, "delta": {"type": "text_delta", "text": block["text"]}})
+        ev("content_block_stop", {"type": "content_block_stop", "index": at})
         ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None}, "usage": {"output_tokens": 5}})
         ev("message_stop", {"type": "message_stop"})
         self.wfile.flush()
@@ -762,6 +825,10 @@ def test_pod_body_is_locked_leased_and_correct():
                    "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0", "--jinja"):
         check(needle in a4, f"Qwen 4: 1M memory, q8 keys and values, Qwen's thinking sampling: {needle!r} in {a4}")
     check("q4_0" not in a4, "no q8_0/q4_0 mix: the official image has no fast attention for it (plan 3i)")
+    for c in (body["cmd"], q4["cmd"]):
+        check(c[c.index("--reasoning-budget") + 1] == "16384" and c[c.index("--reasoning-budget-message") + 1] == CA.THINK_STOP_LINE
+              and "\n" not in CA.THINK_STOP_LINE and CA.THINK_STOP_LINE.strip().startswith("Considering the limited time by the user"),
+              f"every server ends a thought at 16,384 tokens, with Qwen's own line (plan 3p): {c}")
     c4 = q4["cmd"]
     check("--no-mmproj" not in c4 and c4[c4.index("--mmproj-url") + 1] ==
           "https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-F16.gguf",
@@ -3017,6 +3084,235 @@ def test_real_claude_code_ends_a_looping_turn():
     check(FAKE.pods == {}, "the server is deleted")
 
 
+# ---- thinking loops and the owner's phone (plan 3p, 19 Dec): 19 answers stuck writing one 4-character pattern
+# inside the thinking until the answer limit, and six hours without a word to the owner's phone.
+
+def varied(n, seed=0):
+    """Healthy thinking: n characters in which nothing repeats back to back."""
+    parts, i = [], seed
+    while sum(len(p) + 1 for p in parts) < n:
+        parts.append(f"step {i} checks file_{i * 7 % 101}.ts near line {i * 13 % 997}, then "
+                     f"{('reads', 'edits', 'runs', 'greps')[i % 4]} part {i * 31 % 89};")
+        i += 1
+    return " ".join(parts)[:n]
+
+
+def fed_in_pieces(watch, text, seed=7):
+    """Feeds text the way a stream brings it, 1 to 300 characters at a time: where it fired, or None."""
+    import random
+    rnd, at = random.Random(seed), 0
+    while at < len(text):
+        n = rnd.randint(1, 300)
+        if watch.feed(text[at:at + n]):
+            return at + n
+        at += n
+    return None
+
+
+def test_a_stuck_thought_is_spotted_the_way_the_backtest_found():
+    check(fed_in_pieces(CA.ThinkWatch(), varied(60_000)) is None, "a long healthy thought is never taken for a loop")
+    stuck = varied(3_000) + "→ .." * 2_000
+    at = fed_in_pieces(CA.ThinkWatch(), stuck)
+    check(at is not None and at <= 3_000 + 800, f"the 19 Dec pattern is caught within a few hundred characters: {at}")
+    once = CA.ThinkWatch()
+    check(once.feed(stuck) and once.fired and not once.feed("→ .." * 100), "in one piece too, and reported once")
+    quote = varied(260, 900)
+    check(fed_in_pieces(CA.ThinkWatch(), varied(400, 2000) + quote + varied(410, 3000) + quote + varied(390, 4000) + quote) is None,
+          "one long passage quoted three times in different places is not a loop (checked at every character, "
+          "4 healthy thoughts of the owner's chat were cut that way)")
+    check(fed_in_pieces(CA.ThinkWatch(), varied(500, 5000) + quote * 30) is not None, "a long passage repeating back to back is")
+    events = [{"type": "message_start", "message": {"id": "msg_x"}},
+              {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+              {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "plan"}},
+              {"type": "content_block_stop", "index": 0},
+              {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+              {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Sending it now."}},
+              {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "name": "Bash"}},
+              {"type": "content_block_start", "index": 3, "content_block": {"type": "tool_use",
+                                                                            "name": "mcp__plugin_telegram_telegram__reply"}},
+              {"type": "message_delta", "delta": {"stop_reason": "tool_use"}}]
+    a = CA.AnswerWatch()
+    hits = [a.line(x.encode() + b"\n") for x in (": keep-alive\n\n" + sse(*events)).split("\n")]
+    check(not any(hits) and a.id == "msg_x" and a.tools == ["Bash", "mcp__plugin_telegram_telegram__reply"]
+          and a.text == "Sending it now." and a.stop == "tool_use" and not a.cut, f"an answer read as it passes: {vars(a)}")
+    loop = CA.AnswerWatch()
+    hits = [loop.event({"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "→ .." * 10}})
+            for _ in range(40)]
+    check(hits.count(True) == 1, "a stuck thought is reported once")
+
+
+def test_relay_ends_a_stuck_thought_and_the_answer_still_arrives():
+    relay = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")
+    try:
+        FAKE.think_loop = 1
+        code, _, text = relay_call(relay, [{"role": "user", "content": "fix the build"}], stream=True)
+        datas = [json.loads(d) for d in re.findall(r"^data: (.+)$", text, re.M)]
+        mid = datas[0]["message"]["id"]
+        thought = "".join(d["delta"].get("thinking", "") for d in datas if d["type"] == "content_block_delta")
+        check(code == 200 and FAKE.controls == [{"id": mid, "action": "reasoning_end", "auth": "Bearer k"}],
+              f"the relay asked the server to end that thought, by its id, with the session key: {FAKE.controls}")
+        check(thought.endswith(CA.THINK_STOP_LINE) and thought.count("→ ..") < 300,
+              f"within a few hundred characters, then Qwen's line: {thought.count('→ ..')} repeats")
+        check([d["type"] for d in datas][-5:] == ["content_block_start", "content_block_delta", "content_block_stop",
+                                                  "message_delta", "message_stop"]
+              and datas[-4]["delta"]["text"] == "pong" and datas[-2]["delta"]["stop_reason"] == "end_turn",
+              "and the answer follows in the same stream, untouched")
+        check(FAKE.messages[-1]["extra"] == {"reasoning_control": True}, f"each model call arms it: {FAKE.messages[-1]['extra']}")
+        check(wait_for(lambda: [e.get("ok") for e in log_events("thinking_loop_cut")] == [True]), "and the launcher's log says so")
+        FAKE.think_text = varied(20_000)
+        code, _, text = relay_call(relay, [{"role": "user", "content": "plan it"}], stream=True)
+        check(code == 200 and len(FAKE.controls) == 1 and '"pong"' in text, "a long healthy thought runs to its end untouched")
+        FAKE.think_text, FAKE.think_loop = "", 1
+        code, kind, text = relay_call(relay, [{"role": "user", "content": "again"}])   # Claude Code's re-send in one piece
+        ans = json.loads(text)
+        check(code == 200 and "application/json" in kind and len(FAKE.controls) == 2
+              and ans["content"][0]["thinking"].endswith(CA.THINK_STOP_LINE) and ans["content"][1]["text"] == "pong"
+              and ans["stop_reason"] == "end_turn", f"an answer handed over whole has it ended the same way: {str(ans)[:300]}")
+    finally:
+        relay.close()
+
+
+def phone_msg(text, mid):
+    return f'<channel source="plugin:telegram:telegram" chat_id="4242" message_id="{mid}" user="z">\n{text}\n</channel>'
+
+
+def phone_lines():
+    return [c["text"] for c in FAKE.tg_calls if c["method"] == "sendMessage"]
+
+
+def tool_turn(first, name="Bash", inp=None, answer="ok"):
+    """A conversation after one tool step: the owner's message, the model's call, the tool's answer."""
+    return [{"role": "user", "content": first},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_0", "name": name,
+                                               "input": inp or {"command": "npm run build"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_0", "content": answer}]}]
+
+
+def test_phone_hears_when_a_task_stops_and_how_it_goes():
+    saved = CA.STOP_GRACE_SEC, CA.PROGRESS_SEC, CA.WATCH_SEC, CA.RELAY_RETRY_SEC, CA.RELAY_PAUSE_SEC
+    CA.STOP_GRACE_SEC, CA.PROGRESS_SEC, CA.WATCH_SEC, CA.RELAY_RETRY_SEC, CA.RELAY_PAUSE_SEC = 0.5, 1.5, 0.05, 0.3, 0.05
+    quiet = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")   # a session without the phone
+    relay = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")
+    relay.phone = CA.phone_note
+    phone_env = CA.TELEGRAM_ENV
+    phone_env.parent.mkdir(parents=True, exist_ok=True)
+    phone_env.write_text(f"TELEGRAM_BOT_TOKEN={STUDIO_TOKEN}\n", encoding="utf-8")
+    try:
+        relay_call(quiet, [{"role": "user", "content": phone_msg("check the build", 1)}])
+        relay_call(relay, [{"role": "user", "content": "check the build"}])
+        relay_call(relay, [{"role": "user", "content": phone_msg("earlier", 2)}, {"role": "assistant", "content": "done"},
+                           {"role": "user", "content": "now this, typed at the laptop"}])
+        time.sleep(1)
+        check(phone_lines() == [], f"nothing without the phone, nor for messages typed at the laptop: {phone_lines()}")
+        relay_call(relay, [{"role": "user", "content": phone_msg("what is in the readme?", 20)}])
+        check(wait_for(lambda: phone_lines(), 5) and phone_lines() == ["✅ Alt finished, but it did not reply here. "
+                                                                      "Its last message:\n\npong"],
+              f"a one-answer task with no reply to the phone: its last words: {phone_lines()}")
+        FAKE.tg_calls.clear()
+        FAKE.script = [("Bash", {"command": "npm run build", "description": "build"})]
+        first = phone_msg("fix the build", 3)
+        relay_call(relay, [{"role": "user", "content": first}])
+        time.sleep(0.8)
+        check(phone_lines() == [], "a step still running is not a stop")
+        relay_call(relay, tool_turn(first))
+        check(wait_for(lambda: phone_lines(), 5) and len(phone_lines()) == 1 and "finished" in phone_lines()[0]
+              and phone_lines()[0].endswith("pong") and FAKE.tg_calls[-1]["chat_id"] == "4242",
+              f"the turn ended without a reply: its last words, to the chat the message came from: {phone_lines()}")
+        time.sleep(0.8)
+        check(len(phone_lines()) == 1, "once")
+        FAKE.tg_calls.clear()
+        reply = ("mcp__plugin_telegram_telegram__reply", {"chat_id": "4242", "text": "fixed"})
+        FAKE.script = [reply]
+        first = phone_msg("fix it again", 4)
+        relay_call(relay, [{"role": "user", "content": first}])
+        relay_call(relay, tool_turn(first, *reply, answer="sent"))
+        time.sleep(1.2)
+        check(phone_lines() == [], f"its own reply to the phone was its last step: nothing added: {phone_lines()}")
+        FAKE.script, FAKE.limit_answers = [], 2
+        first = phone_msg("think hard", 5)
+        relay_call(relay, [{"role": "user", "content": first}])
+        time.sleep(0.3)
+        check(phone_lines() == [], "an answer cut at the limit is not a stop while Claude Code can still try again")
+        relay_call(relay, [{"role": "user", "content": first}, {"role": "assistant", "content": [{"type": "thinking", "thinking": "x"}]},
+                           {"role": "user", "content": "Output token limit hit. Resume directly."}])
+        check(wait_for(lambda: phone_lines(), 5) and len(phone_lines()) == 1 and "length limit" in phone_lines()[0]
+              and "continue" in phone_lines()[0], f"once it stops trying, the phone hears why: {phone_lines()}")
+        limits = log_events("answer_limit")
+        check(len(limits) == 2 and all(e["thought"] > 0 and e["words"] == 0 and e["cut"] is False for e in limits),
+              f"each answer cut at the limit is logged by size, thinking or words: {limits}")
+        FAKE.tg_calls.clear()
+        FAKE.cut_calls = 1000   # every try: the line drops before any answer
+        try:
+            relay_call(relay, [{"role": "user", "content": phone_msg("still there?", 6)}])
+            check(False, "a server that cannot be reached gives no answer")
+        except urllib.error.HTTPError as e:
+            check(e.code == 502, f"the relay gave up: {e.code}")
+        FAKE.cut_calls = 0
+        check(wait_for(lambda: phone_lines(), 5) and "could not reach its server" in phone_lines()[0],
+              f"and the phone hears that: {phone_lines()}")
+        FAKE.tg_calls.clear()
+        FAKE.script = [("Bash", {"command": "npm test", "description": "tests"})]
+        first = phone_msg("run the tests", 7)
+        relay_call(relay, [{"role": "user", "content": first}])
+        check(wait_for(lambda: phone_lines(), 4) and "still working on your message" in phone_lines()[0]
+              and "1 step since your message: 1 command" in phone_lines()[0], f"a progress line while a step runs: {phone_lines()}")
+        relay_call(relay, tool_turn(first))
+        check(wait_for(lambda: len(phone_lines()) == 2, 5) and "finished" in phone_lines()[1], f"then how it ended: {phone_lines()}")
+        kinds = [e.get("kind") for e in log_events("phone_line")]
+        check(kinds.count("progress") == 1 and kinds.count("stop") == 5 and all(e.get("sent") for e in log_events("phone_line")),
+              f"each line is in the launcher's log: {kinds}")
+    finally:
+        CA.STOP_GRACE_SEC, CA.PROGRESS_SEC, CA.WATCH_SEC, CA.RELAY_RETRY_SEC, CA.RELAY_PAUSE_SEC = saved
+        FAKE.cut_calls = 0
+        for r in (quiet, relay):
+            r.close()
+        phone_env.unlink(missing_ok=True)
+
+
+def test_real_claude_code_tells_the_phone_how_its_turn_ended():
+    """The real Claude Code makes the calls. A tool step and a last answer without a reply reach the phone
+    as its last words, once. When every answer stops at the answer limit, Claude Code gives up and the
+    phone hears that; its own follow-up calls come well inside the grace."""
+    repo = git_repo("phone-repo", {"README.md": "hi\n"})
+    saved = CA.STOP_GRACE_SEC, CA.WATCH_SEC
+    CA.STOP_GRACE_SEC, CA.WATCH_SEC = 3.0, 0.1
+    relay = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")
+    relay.phone = CA.phone_note
+    phone_env = CA.TELEGRAM_ENV
+    phone_env.parent.mkdir(parents=True, exist_ok=True)
+    phone_env.write_text(f"TELEGRAM_BOT_TOKEN={STUDIO_TOKEN}\n", encoding="utf-8")
+    env = CA.lane_env(relay.url, "k", "qwen4", 131072, "server")
+    argv = [CA.resolve_claude()] + CA.lane_args("qwen4", "Qwen 4", "a test server", "drive", named=False)
+
+    def run(text):   # the message goes in on stdin: on Windows, < and > in an argument reach cmd as redirections
+        return subprocess.run(argv + ["-p"], input=text, env=env, cwd=repo, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=150)
+    try:
+        FAKE.script = [("Bash", {"command": "echo hi", "description": "say hi"})]
+        r = run(phone_msg("check the readme", 31))
+        main = [m for m in FAKE.messages if m.get("tools")]
+        check(r.returncode == 0 and len(main) == 2 and main[-1]["extra"] == {"reasoning_control": True},
+              f"a tool step and a last answer, each call armed: rc {r.returncode} {len(main)} {(r.stdout + r.stderr)[-500:]}")
+        check(wait_for(lambda: phone_lines(), 10) and len(phone_lines()) == 1 and phone_lines()[0].endswith("pong"),
+              f"the phone gets its last words: {phone_lines()}")
+        time.sleep(3.5)
+        check(len(phone_lines()) == 1, f"once, whatever Claude Code sends after its turn: {phone_lines()}")
+        FAKE.tg_calls.clear()
+        FAKE.messages.clear()
+        FAKE.script, FAKE.limit_answers = [], 30
+        r = run(phone_msg("think it through", 32))
+        main = [m for m in FAKE.messages if m.get("tools")]
+        gaps = [round(b["at"] - a["at"], 2) for a, b in zip(main, main[1:])]
+        check(2 <= len(main) < 30 and max(gaps) < CA.STOP_GRACE_SEC,
+              f"Claude Code tried again {len(main) - 1} times, each within the grace (gaps {gaps}), then gave up")
+        check(wait_for(lambda: phone_lines(), 10) and len(phone_lines()) == 1 and "length limit" in phone_lines()[0],
+              f"and the phone hears why it stopped: {phone_lines()} / {(r.stdout + r.stderr)[-300:]}")
+    finally:
+        CA.STOP_GRACE_SEC, CA.WATCH_SEC = saved
+        relay.close()
+        phone_env.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     only = sys.argv[1:]
     for fn in (test_bare_command_and_shortcuts_open_a_session, test_bot_token_file_gets_plain_line_endings,
@@ -3064,7 +3360,11 @@ if __name__ == "__main__":
                test_real_claude_code_re_sent_in_one_piece_gets_its_answer,
                test_driven_session_sleeps_when_idle_and_wakes_for_the_same_chat,
                test_continue_goes_on_with_the_same_chat_on_a_new_server,
-               test_relay_notes_a_repeat_and_ends_the_tenth_itself, test_real_claude_code_ends_a_looping_turn):
+               test_relay_notes_a_repeat_and_ends_the_tenth_itself, test_real_claude_code_ends_a_looping_turn,
+               test_a_stuck_thought_is_spotted_the_way_the_backtest_found,
+               test_relay_ends_a_stuck_thought_and_the_answer_still_arrives,
+               test_phone_hears_when_a_task_stops_and_how_it_goes,
+               test_real_claude_code_tells_the_phone_how_its_turn_ended):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)
     SERVER.shutdown()

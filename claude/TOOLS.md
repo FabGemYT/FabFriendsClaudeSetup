@@ -1158,6 +1158,19 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     only 300 s by default. The relay streams every one-piece call from the server and hands over the
     whole answer (live: 524 at 125.9 s straight, whole at 143.0 s through the relay), and lanes set
     `API_TIMEOUT_MS=900000`.
+  - **Thinking loops and phone lines (20 Dec, plan 3p).** On 19 Dec Qwen 4 got stuck 19 times writing
+    one 4-character pattern inside its thinking until Claude Code's answer limit (7 or 30 minutes,
+    then thrown away and tried again): about 4.5 of 6 hours, never seen on 17 or 18 Dec. The relay
+    watches each thought as it streams and, the 3rd time the same 200 characters come back (windows
+    every 25 characters: 19 of 19 caught, 0 of 715 healthy thoughts cut on that chat), calls
+    llama.cpp's `/v1/chat/completions/control` `reasoning_end` with the answer's id (every model call
+    carries `extra_params: {"reasoning_control": true}`); the model writes Qwen's early-stop line and
+    acts in the same answer. Servers also start with `--reasoning-budget 16384` and that line. The owner's
+    phone hears, from the relay, when a turn the owner started from it ends without the model's own reply
+    (its last words or the reason, 2 minutes after the last answer) and every 30 minutes while it
+    runs. Claude Code 2.1.353 retries an answer cut at the limit at once with 128,000 tokens, three
+    times, then gives up. Live (A40, $0.04): both server settings, and `reasoning_end` through
+    Runpod's proxy on `/v1/messages`, work.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served
