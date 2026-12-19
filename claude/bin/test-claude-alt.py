@@ -7,7 +7,9 @@ prove what Claude Code actually sends; the studio's lock runs as the real script
 Run:  py -3 ~/.claude/bin/test-claude-alt.py      (about a minute; prints PASS/FAIL per case)
 """
 import base64
+import http.client
 import importlib.util
+import io
 import json
 import os
 import re
@@ -113,6 +115,13 @@ class Fake:
         # plan 3j: a model call reaches only a machine that exists; the next call can be held back
         self.first_byte_delay = 0   # seconds the next model call waits before its first byte
         self.rented = set()         # every machine id this fake handed out
+        # wifi drops (19 Dec): model calls that reach the proxy, and how the next ones fail
+        self.model_calls = 0
+        self.cut_calls = 0          # the next N calls: the line drops before any answer (a reset)
+        self.statuses = []          # then these answers, e.g. 524: Runpod's proxy gave up waiting
+        self.cut_after_start = False  # the next call: the line drops after the answer has started
+        self.pod_get_broken = False   # Runpod's API fails every question about one machine (500)
+        self.cut_creates = 0          # the next N machine rentals get no answer at all (a reset)
 
 
 FAKE = Fake()
@@ -204,6 +213,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _reset(self):
+        """Drop the connection with a reset, the way a lost wifi line reaches the relay (WinError 10054)."""
+        try:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.connection.close()
+        except OSError:
+            pass
+        self.close_connection = True
 
     # ---- the studio's two outside worlds: Telegram's Bot API and ComfyUI behind the lock
     def _tg(self, body):
@@ -344,6 +362,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"pods": list(FAKE.pods.values())})
             m = re.match(r"^/v2/pods/([^/?]+)$", p)
             if m:
+                if FAKE.pod_get_broken:
+                    return self._send(500, {"error": "internal error"})
                 pod = FAKE.pods.get(m.group(1))
                 return self._send(200, pod) if pod else self._send(404, {"error": "not found"})
             if p.startswith("/hf/models/"):
@@ -430,6 +450,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._comfy(m.group(1), m.group(2), m.group(3) or "", body)
         if p == "/v2/pods":
             with FAKE.lock:
+                cut = FAKE.cut_creates > 0
+                FAKE.cut_creates -= cut
+            if cut:
+                return self._reset()
+            with FAKE.lock:
                 if FAKE.fail_creates > 0:
                     FAKE.fail_creates -= 1
                     return self._send(409, {"error": "There are no instances currently available"})
@@ -447,6 +472,17 @@ class Handler(BaseHTTPRequestHandler):
                 FAKE.rented.add(pid)
                 FAKE.created.append(body)
                 return self._send(201, pod)
+        if re.match(r"^/proxy/[^/]+/v1/messages", p):
+            with FAKE.lock:
+                FAKE.model_calls += 1
+                cut = FAKE.cut_calls > 0
+                FAKE.cut_calls -= cut
+                status = FAKE.statuses.pop(0) if FAKE.statuses and not cut else None
+            if cut:   # the line drops before any answer: the relay's connection is reset, as on 19 Dec
+                return self._reset()
+            if status:   # Runpod's proxy (Cloudflare) waited for headers and gave up: an HTML page
+                return self._send_bytes(status, f"<html><head><title>runpod.io | {status}: A timeout occurred"
+                                                f"</title></head></html>".encode(), "text/html; charset=UTF-8")
         if re.match(r"^/proxy/[^/]+/v1/messages/count_tokens", p):
             return self._send(200, {"input_tokens": 1000})
         m = re.match(r"^/proxy/([^/]+)/v1/messages", p)
@@ -529,6 +565,12 @@ class Handler(BaseHTTPRequestHandler):
         ev("message_start", {"type": "message_start", "message": {"id": mid, "type": "message", "role": "assistant",
            "model": body.get("model"), "content": [], "stop_reason": None, "stop_sequence": None,
            "usage": {**usage, "output_tokens": 1}}})
+        with FAKE.lock:
+            cut, FAKE.cut_after_start = FAKE.cut_after_start, False
+        if cut:   # the line drops once the answer has started (after its first event got through)
+            self.wfile.flush()
+            time.sleep(0.3)
+            return self._reset()
         if block["type"] == "tool_use":
             ev("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {
                "type": "tool_use", "id": block["id"], "name": block["name"], "input": {}}})
@@ -2480,6 +2522,198 @@ def test_idle_server_is_deleted_and_the_next_call_wakes_one():
     check(FAKE.pods == {}, "nothing left running")
 
 
+# ---- wifi drops (19 Dec): the internet went away during a session, three times in 46 s and then
+# for 5 minutes. The switch-off's Runpod call raised an error nothing caught, which ended the lease
+# loop with a traceback over the owner's screen; and a model call cut before its answer started ended the turn.
+OFFLINE_API = "http://claude-alt-offline.invalid/v2"   # fails as it did that day: [Errno 11001] getaddrinfo failed
+
+
+def log_events(name=None):
+    try:
+        rows = [json.loads(x) for x in (CA.STATE / "log.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    except OSError:
+        return []
+    return [r for r in rows if name is None or r.get("event") == name]
+
+
+def relay_raw(relay, path="/v1/messages?beta=true", key="k", stream=False, timeout=60):
+    """One call through the relay: (status, content type, body text), a cut stream included."""
+    conn = http.client.HTTPConnection("127.0.0.1", relay.httpd.server_address[1], timeout=timeout)
+    body = json.dumps({"model": "qwen4", "max_tokens": 16, "stream": stream, "messages": [{"role": "user", "content": "hi"}]})
+    conn.request("POST", path, body=body, headers={"content-type": "application/json", "authorization": f"Bearer {key}"})
+    r = conn.getresponse()
+    try:
+        data = r.read()
+    except (http.client.IncompleteRead, OSError) as e:
+        data = getattr(e, "partial", b"")
+    conn.close()
+    return r.status, r.getheader("content-type") or "", data.decode("utf-8", "replace")
+
+
+def test_no_internet_never_ends_the_lease_loop_or_loses_the_machine():
+    rp = CA.Runpod("fake-runpod-key")
+    srv = CA.Server(rp, "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
+    srv.start()
+    relay = CA.Relay(srv.url, server=srv)
+    online, saved_retry, crashes, hook = CA.RUNPOD_API, CA.WAKE_RETRY_SEC, [], threading.excepthook
+    threading.excepthook = lambda a: crashes.append(f"{a.exc_type.__name__}: {a.exc_value}")
+    try:
+        srv.quiet, srv.idle_sec = True, 600   # as in a driven session
+        check(wait_for(lambda: FAKE.renewals >= 1), "the lease is renewed")
+        CA.RUNPOD_API = OFFLINE_API
+        check(wait_for(lambda: log_events("lease_failed")), "a renewal without internet fails...")
+        check(srv._lease.is_alive() and not crashes, f"...and is only logged; the loop goes on: {crashes}")
+        real = srv._renew_once
+        srv._renew_once = lambda: 1 / 0   # any other surprise inside one round
+        check(wait_for(lambda: log_events("lease_loop_error")), "a surprise in one round is logged...")
+        srv._renew_once = real
+        check(srv._lease.is_alive() and not crashes, f"...and the loop goes on: {crashes}")
+        srv.idle_sec = 0.1   # idle now: the switch-off runs while the internet is down (14:19 that day)
+        check(wait_for(lambda: log_events("delete_unconfirmed"), 20), "the switch-off ran and could not confirm")
+        check(srv._lease.is_alive() and not crashes, f"the lease loop survives it: {crashes}")
+        check(srv.pod_id == "pod1" and "pod1" in FAKE.pods and (CA.STATE / "servers" / "pod1.json").exists(),
+              "the machine it could not delete stays on the list")
+        srv.idle_sec = 600   # the owner is back before the next round, Runpod's API still out of reach
+        code, _ = model_call(relay, key=srv.key)
+        check(code == 200 and FAKE.messages[-1]["pod"] == "pod1" and len(FAKE.created) == 1,
+              f"the owner's next message reaches that same machine, no new one rented: {code} {len(FAKE.created)}")
+        CA.RUNPOD_API = online
+        renewed = FAKE.renewals
+        check(wait_for(lambda: FAKE.renewals > renewed, 15), "back online, its lease is renewed again")
+        srv.idle_sec = 0.1
+        check(wait_for(lambda: srv.pod_id is None and FAKE.pods == {}, 15), "and once idle, the next round deletes it")
+        CA.RUNPOD_API, CA.WAKE_RETRY_SEC = OFFLINE_API, 0
+        srv.idle_sec = 600
+        code, ans = model_call(relay, key=srv.key)
+        check(code == 503 and "did not answer" in ans["error"]["message"] and len(FAKE.created) == 1,
+              f"a message while Runpod is out of reach starts nothing and says why: {code} {ans}")
+        CA.RUNPOD_API = online
+        code, _ = model_call(relay, key=srv.key)
+        check(code == 200 and len(FAKE.created) == 2, f"online again, the next message starts a machine: {code}")
+        check(not crashes, f"no thread ever died: {crashes}")
+    finally:
+        threading.excepthook = hook
+        CA.RUNPOD_API, CA.WAKE_RETRY_SEC = online, saved_retry
+        relay.close()
+        srv.stop()
+    check(FAKE.pods == {}, "nothing left running")
+
+
+def test_a_switch_off_or_rental_whose_answer_was_lost_is_handled_safely():
+    rp = CA.Runpod("fake-runpod-key")
+    srv = CA.Server(rp, "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
+    srv.start()
+    relay = CA.Relay(srv.url, server=srv)
+    try:
+        srv.quiet, srv.idle_sec = True, 0   # the lease loop only renews here
+        FAKE.pod_get_broken = True          # the delete goes through; Runpod's answers about it fail
+        srv._delete_current(keep=True)      # the idle switch-off
+        check(srv.pod_id == "pod1" and "pod1" not in FAKE.pods and log_events("delete_unconfirmed"),
+              "deleted at Runpod, not confirmed: still on the list")
+        FAKE.pod_get_broken = False
+        code, _ = model_call(relay, key=srv.key)
+        check(code == 200 and FAKE.messages[-1]["pod"] == "pod2",
+              f"the owner's next message asks Runpod first, finds it gone and starts a new machine: {code}")
+        srv._delete_current()
+        FAKE.cut_creates = 1   # a rental that gets no answer may still have made a machine
+        code, ans = model_call(relay, key=srv.key)
+        check(code == 503 and "did not answer" in ans["error"]["message"] and len(FAKE.created) == 2,
+              f"so no second machine is rented after it: {code} {len(FAKE.created)}")
+    finally:
+        FAKE.pod_get_broken, FAKE.cut_creates = False, 0
+        relay.close()
+        srv.stop()
+    check(FAKE.pods == {}, "nothing left running")
+
+
+def test_no_internet_at_start_says_so_in_one_line():
+    for args in (["server-status"], ["server-stop"], ["ask", "server", "hi"], ["server", "--no-phone"]):
+        r = run_alt(*args, extra_env={"CLAUDE_ALT_RUNPOD_API": OFFLINE_API}, timeout=60)
+        out = (r.stdout + r.stderr).strip()
+        check(r.returncode == 1 and "Traceback" not in out and "reach Runpod" in out and len(out.splitlines()) == 1,
+              f"{args}: one plain line, no traceback: rc {r.returncode} {out[-800:]!r}")
+    check(not FAKE.created, "and nothing was rented")
+
+
+def test_relay_rides_out_a_short_drop_before_the_answer_starts():
+    rp = CA.Runpod("fake-runpod-key")
+    srv = CA.Server(rp, "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
+    srv.start()
+    relay = CA.Relay(srv.url, server=srv)
+    saved = CA.RELAY_RETRY_SEC, CA.RELAY_PAUSE_SEC
+    CA.RELAY_PAUSE_SEC = 0.05
+    try:
+        FAKE.cut_calls = 3   # 19 Dec: the line dropped three times before the answer started
+        code, ans = model_call(relay, key=srv.key)
+        check(code == 200 and ans["content"][0]["text"] == "pong" and FAKE.model_calls == 4,
+              f"cut three times: still one answer and no error: {code} {FAKE.model_calls}")
+        FAKE.statuses = [524, 524]   # Runpod's proxy gave up waiting for a busy server
+        code, ans = model_call(relay, key=srv.key)
+        check(code == 200 and FAKE.model_calls == 7, f"two 524s: still one answer: {code} {FAKE.model_calls}")
+        check(len(log_events("relay_retry")) == 5 and len(log_events("relay_recovered")) == 2, "each try is logged")
+        FAKE.cut_after_start = True
+        code, _, text = relay_raw(relay, key=srv.key, stream=True)
+        check(code == 200 and "message_start" in text and "message_stop" not in text and FAKE.model_calls == 8,
+              f"a drop after the answer started is never sent again (Claude Code re-sends it): {FAKE.model_calls}")
+        FAKE.cut_calls = 2
+        code, _, _ = relay_raw(relay, path="/v1/messages/count_tokens?beta=true", key=srv.key)
+        check(code == 502 and FAKE.cut_calls == 1, f"only model calls wait; a token count fails at once: {code}")
+        CA.RELAY_RETRY_SEC, FAKE.cut_calls = 1.5, 10 ** 6
+        t = time.time()
+        code, _, text = relay_raw(relay, key=srv.key)
+        took = time.time() - t
+        check(code == 502 and "could not reach" in text and 1.0 < took < 6,
+              f"a line that stays down ends with the error after the waiting time: {code} {took:.1f}s")
+        FAKE.cut_calls, FAKE.statuses = 0, [524] * 100
+        code, ctype, _ = relay_raw(relay, key=srv.key)
+        check(code == 524 and "text/html" in ctype, f"so does a server that stays busy (Runpod's own answer): {code}")
+        check(len(log_events("relay_gave_up")) == 2, "giving up is logged")
+        FAKE.statuses = []
+        CA.RELAY_RETRY_SEC, FAKE.cut_calls = 60, 10 ** 6   # the owner presses Esc while it waits
+        before = FAKE.model_calls
+        s = socket.create_connection(("127.0.0.1", relay.httpd.server_address[1]))
+        body = json.dumps({"model": "qwen4", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}).encode()
+        s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\ncontent-type: application/json\r\n"
+                  + f"authorization: Bearer {srv.key}\r\ncontent-length: {len(body)}\r\n\r\n".encode() + body)
+        check(wait_for(lambda: FAKE.model_calls >= before + 3), "it is trying again")
+        s.close()
+        check(wait_for(lambda: srv.busy == 0 and log_events("relay_client_gone")), "Esc: it stops waiting at once")
+        calls = FAKE.model_calls
+        time.sleep(1)
+        check(FAKE.model_calls == calls, "and nothing more reaches the server")
+    finally:
+        CA.RELAY_RETRY_SEC, CA.RELAY_PAUSE_SEC = saved
+        FAKE.cut_calls, FAKE.statuses = 0, []
+        relay.close()
+        srv.stop()
+    check(FAKE.pods == {}, "nothing left running")
+
+
+def test_real_claude_code_never_sees_a_drop_the_relay_rode_out():
+    FAKE.cut_calls, FAKE.statuses = 2, [524]
+    r = run_alt("ask", "server", "say pong", extra_env={"CLAUDE_ALT_RELAY_PAUSE_SEC": "0.05"})
+    check(r.returncode == 0 and "pong" in r.stdout, f"the real Claude Code gets its answer: rc {r.returncode} "
+                                                    f"{r.stdout[-400:]!r} {r.stderr[-400:]!r}")
+    check(len(log_events("relay_retry")) == 3 and log_events("relay_recovered"), "after the relay tried three more times")
+    check(FAKE.pods == {}, "nothing left running")
+
+
+def test_a_relay_thread_that_fails_never_prints_over_the_session():
+    relay = CA.Relay("http://127.0.0.1:9")
+    saved, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        try:
+            raise ValueError("a surprise")
+        except ValueError:
+            relay.httpd.handle_error(None, ("127.0.0.1", 1))
+        printed = sys.stderr.getvalue()
+    finally:
+        sys.stderr = saved
+        relay.close()
+    check(printed == "" and any("a surprise" in e.get("error", "") for e in log_events("relay_crash")),
+          f"logged, not printed: {printed!r}")
+
+
 def read_lines(proc):
     """A queue fed with the process's output lines."""
     import queue
@@ -2691,6 +2925,12 @@ if __name__ == "__main__":
                test_resume_lists_only_alt_chats_and_a_cancelled_pick_starts_nothing,
                test_an_alt_chat_is_listed_by_the_name_he_gave_it,
                test_cli_accepts_resume_and_continue_like_claude, test_idle_server_is_deleted_and_the_next_call_wakes_one,
+               test_no_internet_never_ends_the_lease_loop_or_loses_the_machine,
+               test_a_switch_off_or_rental_whose_answer_was_lost_is_handled_safely,
+               test_no_internet_at_start_says_so_in_one_line,
+               test_relay_rides_out_a_short_drop_before_the_answer_starts,
+               test_real_claude_code_never_sees_a_drop_the_relay_rode_out,
+               test_a_relay_thread_that_fails_never_prints_over_the_session,
                test_driven_session_sleeps_when_idle_and_wakes_for_the_same_chat,
                test_continue_goes_on_with_the_same_chat_on_a_new_server,
                test_relay_notes_a_repeat_and_ends_the_tenth_itself, test_real_claude_code_ends_a_looping_turn):

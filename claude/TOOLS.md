@@ -1141,6 +1141,18 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     `CLAUDE_CODE_PROMPT_CACHE_TTL=1h`: measured over 62 idle minutes, on reopening an old chat, and
     with the undocumented idle variables set low. Do not propose it for alt again unless a new Claude
     Code release changes this; check with the same probe first.
+  - **Wifi drops (19 Dec, plan 3n).** The wifi went down twice in the owner's overnight session: the idle
+    switch-off's Runpod call met no internet, and its `URLError` ended the lease loop (a traceback
+    over the owner's screen; the machine then stopped by its lease). Now a Runpod call with no answer raises
+    `RunpodNoAnswer` (a `RuntimeError`), the lease loop logs any surprise and goes on, a machine the
+    switch-off could not confirm deleted stays listed and is tried again, and commands run offline
+    print one line. The relay sends a model call again for up to 7 minutes (`RELAY_RETRY_SEC`) after
+    a cut line or Runpod's 524, while nothing of the answer has gone out; Esc stops it. *Measured
+    live (A40, $0.05):* a dead line keeps its slot writing, unread, to its token limit (about 70
+    tokens/s, up to 7.6 minutes at 32,000); Runpod's proxy answers a queued call 524 after 126 s; a
+    clean close frees the slot in 0.6 s. Through `ANTHROPIC_BASE_URL` Claude Code waited 5.5 and
+    9.7 minutes for headers without sending again, so the 5-minute byte watchdog does not cover that
+    wait and the relay's longest (about 9.1 minutes) fits.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served

@@ -32,7 +32,9 @@ Control (it only works on Anthropic's own servers) and auto mode (its safety che
 on the other model). A driven session runs commands without asking (The owner's choice, 17 Dec); the owner's
 deny rules and guard hooks still apply. Web search goes through Exa's free search server, and
 pictures and PDFs reach the model (plan step 3h). A model that repeats one tool call and gets the
-same answer is told so from the 5th time, and its turn ends at the 10th (plan step 3k).
+same answer is told so from the 5th time, and its turn ends at the 10th (plan step 3k). A model call
+the line cuts before its answer starts (a wifi drop) is sent again for up to 7 minutes, and no
+internet never ends the server's lease (19 Dec).
 Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, no money).
 """
 import argparse
@@ -45,6 +47,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -53,6 +56,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -101,6 +105,19 @@ DEFAULT_MAX_PRICE = 1.50   # $/hour; anything dearer needs --max-price, so a bus
 # WAKE_RETRY_SEC, so Claude Code's own retries cannot rent machine after machine.
 IDLE_MIN = float(os.environ.get("CLAUDE_ALT_IDLE_MIN", "30"))
 WAKE_RETRY_SEC = float(os.environ.get("CLAUDE_ALT_WAKE_RETRY_SEC", "120"))
+# Wifi drops (19 Dec): a model call that cannot reach the server, or that Runpod's proxy gave up on,
+# goes to the server again while Claude Code waits, as long as nothing of the answer has gone out,
+# for up to RELAY_RETRY_SEC from when it came in. Measured live that day (A40): a call whose line
+# dies keeps its slot writing, unread, to its token limit (about 70 tokens/s, so up to 7.6 minutes
+# at Claude Code's 32,000), and with both slots taken Runpod's proxy answers a new call 524 after
+# 126 s. A try begun at 7 minutes ends by about 9.1, inside the 10 minutes Claude Code waits for an
+# answer to start (API_TIMEOUT_MS; measured: it waited 5.5 and 9.7 minutes without sending again).
+# Pauses between tries double from RELAY_PAUSE_SEC up to RELAY_PAUSE_MAX, so a line that is back
+# is noticed within seconds.
+RELAY_RETRY_SEC = float(os.environ.get("CLAUDE_ALT_RELAY_RETRY_SEC", "420"))
+RELAY_PAUSE_SEC = float(os.environ.get("CLAUDE_ALT_RELAY_PAUSE_SEC", "1"))
+RELAY_PAUSE_MAX = 15
+RETRY_STATUSES = (524,)
 TELEGRAM_API = os.environ.get("CLAUDE_ALT_TELEGRAM_API", "https://api.telegram.org")
 
 # Server models. ctx is the context the server allocates; VRAM sums: weights + KV cache (q8_0) + ~2 GB.
@@ -289,6 +306,10 @@ def restore_saved_model(before):
 
 # --------------------------------------------------------------------------- Runpod
 
+class RunpodNoAnswer(RuntimeError):
+    """Runpod's API gave no usable answer: no internet, a DNS failure, a timeout, a cut line."""
+
+
 class Runpod:
     def __init__(self, key):
         self.key = key
@@ -306,8 +327,16 @@ class Runpod:
         except urllib.error.HTTPError as e:
             if ok404 and e.code == 404:
                 return None
-            detail = e.read().decode("utf-8", "replace")[:400]
+            try:
+                detail = e.read().decode("utf-8", "replace")[:400]
+            except (OSError, http.client.HTTPException):
+                detail = ""
             raise RuntimeError(f"Runpod {method} {path} -> {e.code}: {detail}") from None
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            # 19 Dec: with the wifi down this was a URLError ("getaddrinfo failed"), which went past
+            # every caller (they handle RuntimeError) and ended the lease loop. Now a failed call.
+            raise RunpodNoAnswer(f"can't reach Runpod ({method} {path.split('?')[0]}: "
+                                 f"{getattr(e, 'reason', None) or e})") from None
 
     def gpus(self, cloud, min_cuda=None):
         q = f"/catalog/gpus?include=AVAILABILITY&product=POD&cloud={cloud}&minCudaVersion={min_cuda or MIN_CUDA}"
@@ -364,6 +393,8 @@ def pick_gpus(rp, min_vram, max_price, places=None, min_cuda=None, prefer=()):
     for cloud in ("COMMUNITY", "SECURE"):
         try:
             items = rp.gpus(cloud, min_cuda)
+        except RunpodNoAnswer:
+            raise   # no internet is not "no GPU free": the caller says Runpod did not answer
         except RuntimeError as e:
             log("catalog_error", cloud=cloud, error=str(e)[:200])
             continue
@@ -597,6 +628,8 @@ class Server:
                 break
             try:
                 pod = self.rp.create(self.make_pod_body(gpu))
+            except RunpodNoAnswer:
+                raise   # no answer at all: that machine may exist, so no second one (its lease stops it)
             except RuntimeError as e:
                 last_error = str(e)
                 log("create_failed", gpu=gpu["id"], cloud=gpu["cloud"], error=last_error[:200])
@@ -720,18 +753,24 @@ class Server:
 
     def _renew_loop(self):
         while not self._stop.wait(RENEW_SEC):
-            pod_id = self.pod_id
-            if not pod_id or self.reused:
-                continue
-            if self.idle_sec and self._idle_check(pod_id):
-                continue
             try:
-                self.rp.renew(pod_id)
-                if self.pod_id == pod_id:
-                    self.lease_until = time.time() + LEASE_MIN * 60
-                log("lease_renewed", pod=pod_id)
-            except RuntimeError as e:
-                log("lease_failed", pod=pod_id, error=str(e)[:200])
+                self._renew_once()
+            except Exception as e:  # noqa: BLE001  one bad round must never end the lease (19 Dec)
+                log("lease_loop_error", error=f"{type(e).__name__}: {e}"[:300])
+
+    def _renew_once(self):
+        pod_id = self.pod_id
+        if not pod_id or self.reused:
+            return
+        if self.idle_sec and self._idle_check(pod_id):
+            return
+        try:
+            self.rp.renew(pod_id)
+            if self.pod_id == pod_id:
+                self.lease_until = time.time() + LEASE_MIN * 60
+            log("lease_renewed", pod=pod_id)
+        except RuntimeError as e:   # no internet included: the next round tries again
+            log("lease_failed", pod=pod_id, error=str(e)[:200])
 
     # -- a driven session's machine, there when a model call needs it (plan 3j)
     def _idle_check(self, pod_id):
@@ -746,7 +785,7 @@ class Server:
             idle = time.time() - self.last_used
             if not self.busy and idle >= self.idle_sec:
                 log("idle_off", pod=pod_id, idle_min=round(idle / 60, 1))
-                self._delete_current()
+                self._delete_current(keep=True)
                 return True
             if not self._running():
                 log("server_gone", pod=pod_id)
@@ -798,8 +837,11 @@ class Server:
             self.busy = max(0, self.busy - 1)
             self.last_used = time.time()
 
-    def _delete_current(self, quiet=False):
-        """Delete the current pod, confirm it, and add its cost to this launch's total."""
+    def _delete_current(self, quiet=False, keep=False):
+        """Delete the current pod, confirm it, and add its cost to this launch's total. keep (the idle
+        switch-off): when Runpod cannot confirm it (no internet, 19 Dec), the pod stays on the list,
+        so the next lease round tries again and a model call before then still finds it, after
+        asking Runpod. While stopping it is forgotten as before; its lease stops it."""
         pod_id = self.pod_id
         if not pod_id:
             return
@@ -813,6 +855,10 @@ class Server:
                 log("delete_failed", pod=pod_id, attempt=attempt, error=str(e)[:200])
             time.sleep(2)
         else:
+            if keep and not self._stop.is_set():
+                log("delete_unconfirmed", pod=pod_id)
+                self.lease_until = 0   # its state is unknown: ensure() asks Runpod before the next call uses it
+                return
             self._say(f"WARNING: could not confirm server {pod_id} was deleted. Run `claude-alt server-stop`. "
                       f"It stops itself within {LEASE_MIN} minutes either way.")
         mins = (time.time() - (self.started or time.time())) / 60
@@ -897,6 +943,15 @@ def send_error(h, code, etype, message):
         h.wfile.write(msg)
     except OSError:
         pass
+
+
+def client_gone(h):
+    """True when Claude Code has closed its connection to the relay (Esc, or its own timeout)."""
+    try:
+        ready, _, _ = select.select([h.connection], [], [], 0)
+        return bool(ready) and h.connection.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
 
 
 TELEGRAM_CHAT = re.compile(r'<channel source="plugin:telegram[^"]*" chat_id="(-?\d+)"')
@@ -1324,7 +1379,9 @@ class Relay:
     not supported" answer turns pictures into a note for the rest of the session and sends again
     (at most twice in all), so one picture can never end a session. In a driven session the server's
     machine is off while idle, and the next model call wakes it first (Server.ensure, plan 3j). A
-    model stuck repeating one tool call is told from the 5th repeat and stopped at the 10th (plan 3k)."""
+    model stuck repeating one tool call is told from the 5th repeat and stopped at the 10th (plan 3k).
+    A model call that cannot reach the server, or that Runpod's proxy gave up on (524), goes again
+    while nothing of the answer has gone out, for up to RELAY_RETRY_SEC (19 Dec)."""
 
     def __init__(self, upstream, images=True, server=None):
         self.upstream = upstream.rstrip("/")
@@ -1347,12 +1404,18 @@ class Relay:
                 n = int(self.headers.get("content-length") or 0)
                 relay.forward(self, self.rfile.read(n) if n else b"")
 
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Quiet(ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                # a surprise in one call goes to the log, never as a traceback over the owner's session
+                log("relay_crash", error=traceback.format_exc()[-500:])
+
+        self.httpd = Quiet(("127.0.0.1", 0), Handler)
         self.httpd.daemon_threads = True
         self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
     def forward(self, h, data):
+        h.arrived = time.time()   # RELAY_RETRY_SEC counts from here, a wake included
         srv = self.server
         body = None
         if h.command == "POST" and h.path.split("?")[0] == "/v1/messages" and data:
@@ -1415,7 +1478,11 @@ class Relay:
                    if k.lower() not in ("host", "content-length", "connection", "accept-encoding")}
         headers["Accept-Encoding"] = "identity"
         sent = False
-        for attempt in range(3):
+        t0 = getattr(h, "arrived", None) or time.time()
+        model_call = isinstance(body, dict) and h.path.split("?")[0] == "/v1/messages"
+        until = t0 + RELAY_RETRY_SEC if model_call else 0   # 0: a token count or the like fails at once
+        resends = tries = 0
+        while True:
             if isinstance(body, dict):
                 data = json.dumps(adapt_request(body, self.dropped, self.images)).encode()
             if data is not None:
@@ -1424,18 +1491,26 @@ class Relay:
             try:
                 conn.request(h.command, prefix + h.path, body=data, headers=headers)
                 resp = conn.getresponse()
+                if resp.status in RETRY_STATUSES and self._again(h, until, tries, f"HTTP {resp.status}"):
+                    tries += 1
+                    continue
                 stream = "text/event-stream" in (resp.getheader("content-type") or "")
                 payload = None if stream else resp.read()
-                if payload is not None and resp.status >= 400 and isinstance(body, dict) and attempt < 2:
+                if payload is not None and resp.status >= 400 and isinstance(body, dict) and resends < 2:
                     bad = schema_error_tools(payload, json.loads(data)) - self.dropped
                     if bad:
                         self.dropped |= bad
                         log("tool_dropped", tools=sorted(bad), error=payload[:300].decode("utf-8", "replace"))
+                        resends += 1
                         continue
                     if self.images and NO_VISION in payload.decode("utf-8", "replace"):
                         self.images = False
                         log("images_off", error=payload[:300].decode("utf-8", "replace"))
+                        resends += 1
                         continue
+                if tries:
+                    log("relay_recovered", tries=tries, status=resp.status, seconds=round(time.time() - t0, 1))
+                sent = True   # from here Claude Code has the start of the answer: never send it again
                 h.send_response(resp.status)
                 for k, v in resp.getheaders():
                     if k.lower() not in ("transfer-encoding", "connection", "content-length"):
@@ -1443,11 +1518,9 @@ class Relay:
                 if payload is not None:
                     h.send_header("Content-Length", str(len(payload)))
                     h.end_headers()
-                    sent = True
                     h.wfile.write(payload)
                 else:
                     h.end_headers()
-                    sent = True
                     while True:
                         line = resp.readline()
                         if not line:
@@ -1457,10 +1530,14 @@ class Relay:
                 return
             except (OSError, http.client.HTTPException, ValueError) as e:
                 log("relay_error", error=str(e)[:200])
+                if not sent and not isinstance(e, ValueError) and self._again(h, until, tries, str(e)[:120]):
+                    tries += 1
+                    continue
                 if not sent:
+                    waited = f" for {(time.time() - t0) / 60:.0f} min" if tries else ""
                     try:
                         msg = json.dumps({"type": "error", "error": {"type": "api_error",
-                                          "message": f"claude-alt relay could not reach the model server: {e}"}}).encode()
+                                          "message": f"claude-alt relay could not reach the model server{waited}: {e}"}}).encode()
                         h.send_response(502)
                         h.send_header("content-type", "application/json")
                         h.send_header("Content-Length", str(len(msg)))
@@ -1471,6 +1548,26 @@ class Relay:
                 return
             finally:
                 conn.close()
+
+    def _again(self, h, until, tries, why):
+        """Before a model call goes to the server again (RELAY_RETRY_SEC): a pause of 1, 2, 4 ... up to
+        15 s, the last one up to the end of the waiting time. False when that time is over or Claude
+        Code stopped waiting (Esc, or its own timeout); the call then ends as before, with the last
+        answer or error."""
+        pause = min(RELAY_PAUSE_MAX, RELAY_PAUSE_SEC * 2 ** tries, until - time.time())
+        if pause <= 0:
+            if until:
+                log("relay_gave_up", tries=tries, why=why)
+            return False
+        log("relay_retry", attempt=tries + 1, why=why, pause=round(pause, 2))
+        end = time.time() + pause
+        while not client_gone(h):
+            left = end - time.time()
+            if left <= 0:
+                return True
+            time.sleep(min(0.5, left))
+        log("relay_client_gone", tries=tries)
+        return False
 
     def close(self):
         self.httpd.shutdown()
@@ -1982,10 +2079,17 @@ def main(argv=None):
     sub.add_parser("server-stop")
     sub.add_parser("studio")
     ns = ap.parse_args(argv)
-    if ns.cmd == "server":
-        return cmd_drive(ns, passthrough)
-    return {"ask": cmd_ask, "delegate": cmd_delegate, "models": cmd_models,
-            "server-status": cmd_status, "server-stop": cmd_stop, "studio": cmd_studio}[ns.cmd](ns)
+    try:
+        if ns.cmd == "server":
+            return cmd_drive(ns, passthrough)
+        return {"ask": cmd_ask, "delegate": cmd_delegate, "models": cmd_models,
+                "server-status": cmd_status, "server-stop": cmd_stop, "studio": cmd_studio}[ns.cmd](ns)
+    except RuntimeError as e:
+        # Runpod out of reach (no internet) or refusing: one plain line, not a traceback (19 Dec).
+        log("command_failed", cmd=ns.cmd, error=f"{type(e).__name__}: {e}"[:300], where=traceback.format_exc()[-300:])
+        say(" ".join(str(e).split()) + (". Is the internet down? Try again once it is back."
+                                        if isinstance(e, RunpodNoAnswer) else ""))
+        return 1
 
 
 if __name__ == "__main__":
