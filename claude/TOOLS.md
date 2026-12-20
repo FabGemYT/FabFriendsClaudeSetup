@@ -1125,8 +1125,9 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     2,082 times in a row (six and a half hours, no thinking at all) until Claude Code's own
     auto-summary at 967k tokens ended it; nothing else stops a loop, and the idle stop never fires
     while the model keeps calling. The relay now counts the latest steps in a row with the same tool
-    call(s) and the same answer(s) (`repeat_run`: tool ids and attached reminders ignored, a message
-    from the owner starts again). From the 5th, the answer carries a note inside the tool result, the same
+    call(s) and the same answer(s), and since plan 3r circles of up to 5 steps, a whole round as one
+    repeat (`repeat_run`: tool ids and attached reminders ignored, a message from the owner starts again).
+    From the 5th, the answer carries a note inside the tool result, the same
     on every call so the server's cache holds (`note_repeats`); at the 10th the relay answers with a
     finished turn itself (`stop_loop`, `send_text_answer`): nothing reaches the server, so nothing
     wakes it, the owner's phone gets one line, and `loop_note`/`loop_stop` go to the log. Rules followed:
@@ -1175,11 +1176,27 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     on by default: every past thought goes back to it on every call (measured: what it re-read grew
     by each whole answer, thinking included, across the owner's messages too). The thoughts the relay cut
     stayed in and made the next one stick sooner (14 of 15 stuck, the cut point falling from about
-    1,100 to 450 characters). The relay now leaves out of each request every thought holding Qwen's
-    early-stop line and every thought its current machine did not write (fingerprints per machine; a
-    new machine starts with none and re-reads the chat anyway). Dropping old thinking at each new
+    1,100 to 450 characters). 3q left the cut thoughts, and every one from before the current machine,
+    out of each request; plan 3r replaced that rule (next point). Dropping old thinking at each new
     message instead would make llama.cpp re-read the last task first: v1.2.0 keeps a checkpoint just
     before every prompt's end, 32 per slot, older ones thinned to one per 8,192 tokens.
+  - **Circles, and thinking after a server sleep (20 Dec, plan 3r).** Two steps took turns 300 times
+    in 2 h 50 min: the loop stop only saw one step in a row, and the phone kept hearing "still
+    working". The stop now counts circles of up to 5 steps (Gemini CLI's rule), and the phone's
+    progress line says so when half or more of its steps were repeats. Both circles so far (18 and 20
+    Dec) came while the model was not thinking between steps. Why it was not: Qwen 4's template shows a
+    past step without a thought as `<think></think>` and the model copies what it sees, so leaving
+    thoughts out switches its thinking off. Now each past thought goes back up to where it went wrong
+    (`healthy_part`: the stuck pattern's first sign, `STUCK_SIGN`, or Qwen's early-stop line), for every
+    machine. *Live (A40, the owner's own past requests sent again):* healthy thoughts left out, 0 of 16 next
+    steps began with a thought, kept, 16 of 16; the 19 Dec slide, every thought whole, 10 of 10 next ones
+    had the pattern, the bad ones left out, 10 of 10 steps without a thought, each up to its first sign,
+    10 of 10 with one, 7 healthy; the morning of 20 Dec, when all 12 real ones got stuck, 10 of 10
+    healthy; the 20 Dec circle at its 5th round, 6 of 6 the same step again without the note, 2 of 10
+    with it. When the owner's Runpod credit runs out (the machine stopped, 404; each rental 402), the phone and
+    the window say that, not an HTTP number. *To replay a past request exactly:* Claude Code's own chat
+    file has it, in `api-request` rows (`base`, `keep` and `tail` hashes), `api-request-blob` and
+    `api-request-shape`.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served

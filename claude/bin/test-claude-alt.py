@@ -122,6 +122,8 @@ class Fake:
         self.cut_after_start = False  # the next call: the line drops after the answer has started
         self.pod_get_broken = False   # Runpod's API fails every question about one machine (500)
         self.cut_creates = 0          # the next N machine rentals get no answer at all (a reset)
+        self.no_credit = False        # the owner's Runpod credit ran out: every rental is refused, as on 20 Dec
+        self.refused_creates = 0      # how many were
         self.cut_comments_only = False  # the next streamed answer: keep-alive bytes only, then a reset
         self.slow_start = 0             # the next streamed answer: this many seconds of keep-alive bytes first
         # thinking loops and the owner's phone (plan 3p): main-conversation answers that think first
@@ -464,6 +466,10 @@ class Handler(BaseHTTPRequestHandler):
             if cut:
                 return self._reset()
             with FAKE.lock:
+                if FAKE.no_credit:   # Runpod's own words that day
+                    FAKE.refused_creates += 1
+                    return self._send(402, {"detail": "Your account balance is too low to rent a pod. Please add funds to your "
+                                                      "account.", "status": 402, "title": "Payment Required"})
                 if FAKE.fail_creates > 0:
                     FAKE.fail_creates -= 1
                     return self._send(409, {"error": "There are no instances currently available"})
@@ -1231,8 +1237,18 @@ def looping(count, start=0, first="carry on with the plan", **kw):
 NOTE_MARK = "has now returned this same result"
 
 
+def circle(rounds, steps=2, more=0, first="fix the build", **kw):
+    """The owner's message, then `rounds` rounds of `steps` different steps taking turns (the shape of 20 Dec),
+    and `more` steps of the next round."""
+    return [{"role": "user", "content": first}] + [m for n in range(rounds * steps + more) for m in tool_step(
+        n, cmd=f"node -e step{n % steps}", answer=f"answer {n % steps}", **kw)]
+
+
+CIRCLE_MARK = "you are going round in a circle"
+
+
 def test_a_loop_is_counted_only_when_the_call_and_its_answer_repeat():
-    run = lambda msgs: len(CA.repeat_run(msgs))  # noqa: E731
+    run = lambda msgs: len(CA.repeat_run(msgs)[0])  # noqa: E731
     steps = lambda a, b, **kw: [m for n in range(a, b) for m in tool_step(n, **kw)]  # noqa: E731
     check(CA.LOOP_NOTE_AT == 5 and CA.LOOP_STOP_AT == 10, "a note from the 5th repeat, the turn ends at the 10th")
     check(run(looping(4)) == 4 and run(looping(2082)) == 2082, "identical steps in a row are counted (18 Dec: 2,082)")
@@ -1266,6 +1282,48 @@ def test_a_loop_is_counted_only_when_the_call_and_its_answer_repeat():
     listed = adapt(looping(5, answer=[{"type": "text", "text": "aaaaaaa."}]))[-1]["content"][0]["content"]
     check(listed[0]["text"] == "aaaaaaa." and NOTE_MARK in listed[-1]["text"], f"and after a listed answer: {listed}")
     check(CA.adapt_request({"messages": nine}) == {"messages": nine}, "adapting twice adds nothing")
+
+
+def test_a_circle_of_steps_counts_like_one_repeated_step():
+    """Plan 3r: on 20 Dec two steps took turns 300 times, and counting one step in a row never saw it."""
+    def run(msgs):
+        rounds, steps = CA.repeat_run(msgs)
+        return len(rounds), steps
+    check(CA.LOOP_STEPS == 5 and run(circle(300)) == (300, 2), f"the circle of 20 Dec: {run(circle(300))}")
+    check(run(circle(4)) == (1, 1) and run(circle(5)) == (5, 2), "two steps taking turns count from their 5th round")
+    for k in (2, 3, 4, 5):
+        check(run(circle(5, k)) == (5, k) and run(circle(10, k)) == (10, k), f"and so do {k}: {run(circle(5, k))}")
+    check(run(circle(9, 6)) == (1, 1), "six different steps going round are not taken for one")
+    check(run(circle(5, more=1)) == (5, 2) and run(circle(6, 3, more=2)) == (6, 3), "only whole rounds count")
+    check(run(looping(10)) == (10, 1), "one step again and again is still a circle of one")
+    check(run(looping(3) + circle(5)[1:]) == (5, 2), "a circle is found after other repeats")
+    moving = circle(12)
+    for i, m in enumerate(moving):
+        if m["role"] == "user" and i % 4 == 0 and i:   # every second answer gets further each time: a build, say
+            m["content"][0]["content"] = f"{i} of 48 done"
+    check(run(moving) == (1, 1), f"a step whose answer moves on is work, not a circle: {run(moving)}")
+    the owner's = [{"role": "assistant", "content": [{"type": "text", "text": "stopped"}]}, {"role": "user", "content": "go on"}]
+    check(run(circle(9) + the owner's + circle(3)[1:]) == (1, 1), "a message from the owner starts the count again")
+    check(run(circle(9) + tool_step(99, cmd="node -e new")) == (1, 1), "and so does any new step")
+    style = "<system-reminder>\nthe output style\n</system-reminder>"
+    check(run(circle(6, extra=style)) == (6, 2) and run(circle(5, calls=2)) == (5, 2),
+          "attached reminders are ignored, and a step with several calls counts whole")
+
+    adapt = lambda msgs: CA.adapt_request({"model": "qwen4", "messages": msgs})["messages"]  # noqa: E731
+    check(CIRCLE_MARK not in json.dumps(adapt(circle(4, more=1))), "no note before the 5th round ends")
+    out = adapt(circle(7, more=1))
+    noted = [i for i, m in enumerate(out) if CIRCLE_MARK in json.dumps(m)]
+    texts = [out[i]["content"][0]["content"] for i in noted]
+    check(noted == [20, 24, 28] and all(f"{n} times in a row" in t and "the same 2 steps" in t and t.startswith("answer 1")
+                                        for n, t in zip((5, 6, 7), texts)),
+          f"a note where the 5th, 6th and 7th round end, each with its count: {noted} {texts[:1]}")
+    check(NOTE_MARK not in json.dumps(out), "and not the words for one repeated call")
+    for k in (1, 2, 3, 5):   # each call as the circle goes on, to the step before it is stopped
+        for n in range(1, 10 * k):
+            whole = circle(10, k)
+            now, then = adapt(whole[:1 + 2 * n]), adapt(whole[:1 + 2 * (n + 1)])
+            check(then[:len(now)] == now, f"what was sent stays as it was, so the server's cache holds: {k} steps, call {n}")
+    check(adapt(out) == out, "adapting twice adds nothing")
 
 
 def tiny_png(rgb=(30, 90, 200), w=8, h=8):
@@ -3064,6 +3122,25 @@ def test_relay_notes_a_repeat_and_ends_the_tenth_itself():
               "a loop stopped while the machine is off wakes nothing")
         events = [json.loads(line).get("event") for line in (CA.STATE / "log.jsonl").read_text(encoding="utf-8").splitlines()]
         check("loop_note" in events and "loop_stop" in events, "both are in the launcher's log")
+        # two steps taking turns (plan 3r)
+        (CA.STATE / "log.jsonl").unlink()
+        FAKE.tg_calls.clear()
+        relay_call(relay, circle(5))
+        res = FAKE.messages[-1]["results_list"]
+        check(CIRCLE_MARK in res[-1] and "5 times in a row" in res[-1] and CIRCLE_MARK not in res[-2],
+              f"the answer that ends the 5th round reaches the model with the note: {res[-2:]}")
+        relay_call(relay, circle(5, more=1))
+        check(FAKE.messages[-1]["results_list"][:-1] == res, "and it stays as it was while the 6th goes on")
+        check([(e["repeats"], e["steps"]) for e in log_events("loop_note")] == [(5, 2)], "logged once, with the steps in a round")
+        sent_before = len(FAKE.messages)
+        code, _, text = relay_call(relay, circle(10, first=from_phone))
+        ans = json.loads(text)
+        check(code == 200 and len(FAKE.messages) == sent_before and ans["stop_reason"] == "end_turn"
+              and "stopped a loop: the same 2 steps went round with the same results 10 times in a row" in ans["content"][0]["text"],
+              f"the 10th round ends the turn, nothing reaches the model: {ans}")
+        wait_for(lambda: notes(), 8)
+        check(len(notes()) == 1 and "went round the same 2 steps 10 times" in notes()[0]["text"]
+              and [(e["repeats"], e["steps"]) for e in log_events("loop_stop")] == [(10, 2)], f"and the owner's phone hears it: {notes()}")
     finally:
         relay.close()
         off.close()
@@ -3084,6 +3161,21 @@ def test_real_claude_code_ends_a_looping_turn():
     noted = [m for m in main if NOTE_MARK in m["result_text"]]
     check(len(noted) == 5 and noted[0]["results"] == 5, "the calls after the 5th to 9th repeat carried the note")
     check("stopped a loop" in out and "API Error" not in out, f"the turn ended cleanly, saying why: {out[-500:]}")
+    check(FAKE.pods == {}, "the server is deleted")
+
+
+def test_real_claude_code_ends_a_turn_going_round_two_steps():
+    """20 Dec's circle with the real Claude Code: two commands taking turns, every answer the same."""
+    repo = git_repo("circle-repo", {"README.md": "hi\n"})
+    FAKE.script = [("Bash", {"command": f"echo {w}", "description": f"check {w}"}) for w in ("one", "two")] * 15
+    r = drive("keep at it until it passes", repo)
+    out = r.stdout + r.stderr
+    main = [m for m in FAKE.messages if m.get("tools")]
+    check(r.returncode == 0 and len(main) == 20 and main[-1]["results"] == 19,
+          f"twenty model calls (the 10th round's last answer never reached the model): {len(main)} / {out[-800:]}")
+    noted = [m["results"] for m in main if CIRCLE_MARK in m["result_text"]]
+    check(noted == list(range(10, 20)), f"every call from the end of the 5th round carried a note: {noted}")
+    check("stopped a loop: the same 2 steps" in out and "API Error" not in out, f"the turn ended cleanly, saying why: {out[-500:]}")
     check(FAKE.pods == {}, "the server is deleted")
 
 
@@ -3138,6 +3230,13 @@ def test_a_stuck_thought_is_spotted_the_way_the_backtest_found():
     hits = [a.line(x.encode() + b"\n") for x in (": keep-alive\n\n" + sse(*events)).split("\n")]
     check(not any(hits) and a.id == "msg_x" and a.tools == ["Bash", "mcp__plugin_telegram_telegram__reply"]
           and a.text == "Sending it now." and a.stop == "tool_use" and not a.cut, f"an answer read as it passes: {vars(a)}")
+    two = CA.AnswerWatch()
+    for i, (name, parts) in enumerate((("Bash", ['{"command": "ls', ' -la"}']), ("Read", ['{"file_path": "a.ts"}']))):
+        two.event({"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "name": name, "input": {}}})
+        for part in parts:
+            two.event({"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": part}})
+    check(two.tools == ["Bash", "Read"] and two.calls == ['Bash{"command": "ls -la"}', 'Read{"file_path": "a.ts"}'],
+          f"each tool call is heard whole, name and input: {two.calls}")
     loop = CA.AnswerWatch()
     hits = [loop.event({"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "→ .." * 10}})
             for _ in range(40)]
@@ -3264,12 +3363,96 @@ def test_phone_hears_when_a_task_stops_and_how_it_goes():
         kinds = [e.get("kind") for e in log_events("phone_line")]
         check(kinds.count("progress") == 1 and kinds.count("stop") == 5 and all(e.get("sent") for e in log_events("phone_line")),
               f"each line is in the launcher's log: {kinds}")
+
+        def twelve_steps(msgs, start, cmd):
+            """12 more steps of a task, each answer new (so the loop stop stays out of it), then its progress line."""
+            FAKE.tg_calls.clear()
+            FAKE.script = [("Bash", {"command": cmd(n), "description": "check"}) for n in range(start + 13)]
+            for n in range(start, start + 12):
+                relay_call(relay, msgs, stream=n % 3 > 0)   # some answers streamed, some in one piece
+                msgs += tool_step(n, cmd=cmd(n), answer=f"answer {n}")
+            check(wait_for(lambda: phone_lines(), 8), "the progress line came")
+            return phone_lines()[0]
+        CA.PROGRESS_SEC = 3.0
+        task = [{"role": "user", "content": phone_msg("fix the types", 8)}]
+        line = twelve_steps(task, 0, lambda n: f"node -e step{n}")
+        check("12 steps since your message: 12 commands" in line and "circles" not in line, f"twelve different steps: {line}")
+        line = twelve_steps(task, 12, lambda n: f"node -e step{n % 2}")
+        check("12 steps since the last update: 12 commands" in line and "Only 2 of those steps were different" in line
+              and "Esc" in line, f"then two taking turns: it says it may be going in circles (20 Dec), counted afresh: {line}")
     finally:
         CA.STOP_GRACE_SEC, CA.PROGRESS_SEC, CA.WATCH_SEC, CA.RELAY_RETRY_SEC, CA.RELAY_PAUSE_SEC = saved
         FAKE.cut_calls = 0
         for r in (quiet, relay):
             r.close()
         phone_env.unlink(missing_ok=True)
+
+
+def test_when_the_runpod_credit_runs_out_it_says_so():
+    """20 Dec, 10:29: Runpod stopped the machine, its proxy answered 404 and each new rental 402, and the
+    phone heard "HTTP 404"."""
+    r = None
+    FAKE.no_credit = True
+    r = run_alt("ask", "server", "what is in the readme?", cwd=git_repo("credit-repo", {"README.md": "hi\n"}))
+    out = r.stdout + r.stderr
+    check(r.returncode != 0 and CA.CREDIT_OUT in out and "402" not in out and FAKE.refused_creates == 1,
+          f"at a start: one plain line, after one try, not one for every card: {FAKE.refused_creates} {out[-400:]}")
+    FAKE.no_credit = False
+    saved = CA.STOP_GRACE_SEC, CA.WATCH_SEC, CA.WAKE_RETRY_SEC
+    CA.STOP_GRACE_SEC, CA.WATCH_SEC, CA.WAKE_RETRY_SEC = 0.3, 0.05, 0
+    srv = CA.Server(CA.Runpod("fake-runpod-key"), "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
+    srv.start()
+    relay = CA.Relay(srv.url, server=srv)
+    relay.phone = CA.phone_note
+    phone_env = CA.TELEGRAM_ENV
+    phone_env.parent.mkdir(parents=True, exist_ok=True)
+    phone_env.write_text(f"TELEGRAM_BOT_TOKEN={STUDIO_TOKEN}\n", encoding="utf-8")
+
+    def fails(text, mid):
+        """The HTTP status a message from the owner's phone ends with, and what the owner's phone then hears."""
+        FAKE.tg_calls.clear()
+        try:
+            relay_call(relay, [{"role": "user", "content": phone_msg(text, mid)}], key=srv.key)
+            code = 200
+        except urllib.error.HTTPError as e:
+            code = e.code
+        wait_for(lambda: phone_lines(), 3)
+        time.sleep(0.6)
+        return code, phone_lines()
+    try:
+        FAKE.statuses = [404]
+        code, lines = fails("fix it", 50)
+        check(code == 404 and len(lines) == 1 and "answered with an error (HTTP 404)" in lines[0],
+              f"a 404 while the machine runs is said as before: {code} {lines}")
+        FAKE.pods.clear()   # Runpod stopped the machine
+        code, lines = fails("fix it again", 51)
+        check(code == 404 and len(lines) == 1 and "Runpod stopped its server" in lines[0] and "credit" in lines[0]
+              and "console.runpod.io/user/billing" in lines[0] and "404" not in lines[0], f"the machine is gone: {code} {lines}")
+        srv._delete_current()   # what the next lease round does
+        FAKE.no_credit, FAKE.refused_creates = True, 0
+        code, lines = fails("continue", 52)
+        check(code == 503 and FAKE.refused_creates == 1 and len(lines) == 2 and "Waking up" in lines[0]
+              and lines[1] == "❌ The alt server could not start. " + CA.CREDIT_OUT, f"the owner's reply before topping up: {code} {lines}")
+        FAKE.tg_calls.clear()
+        first = phone_msg("go on", 53)
+        FAKE.no_credit, FAKE.script = False, [("Bash", {"command": "npm run build", "description": "build"})]
+        relay_call(relay, [{"role": "user", "content": first}], key=srv.key)   # the owner topped up: a machine, a step ...
+        srv._delete_current()                                                   # ... its idle switch-off during a long command
+        FAKE.no_credit = True
+        FAKE.tg_calls.clear()
+        try:
+            relay_call(relay, tool_turn(first), key=srv.key)
+        except urllib.error.HTTPError as e:
+            check(e.code == 503, f"no machine in the middle of a task: {e.code}")
+        check(wait_for(lambda: phone_lines(), 3) and "credit ran out" in phone_lines()[-1] and "Alt stopped" in phone_lines()[-1],
+              f"the stop line says why too: {phone_lines()}")
+    finally:
+        CA.STOP_GRACE_SEC, CA.WATCH_SEC, CA.WAKE_RETRY_SEC = saved
+        FAKE.no_credit = False
+        relay.close()
+        srv.stop()
+        phone_env.unlink(missing_ok=True)
+    check(FAKE.pods == {}, "nothing left running")
 
 
 def test_real_claude_code_tells_the_phone_how_its_turn_ended():
@@ -3316,8 +3499,8 @@ def test_real_claude_code_tells_the_phone_how_its_turn_ended():
         phone_env.unlink(missing_ok=True)
 
 
-# ---- what the model re-reads of its own thinking (plan 3q, 20 Dec): Qwen 4 re-reads every thought it
-# ever wrote, so the stuck ones the relay cut, and yesterday's slowly stuck ones, primed each new one.
+# ---- what the model re-reads of its own thinking (plans 3q and 3r, 20 Dec): Qwen 4 re-reads every
+# thought it ever wrote and copies what it sees: a stuck pattern, and also not thinking at all.
 STUCK = "Plan: check the build " + "→ .." * 300 + CA.THINK_STOP_LINE   # a thought the relay had ended
 
 
@@ -3336,56 +3519,39 @@ def thoughts_in(body):
 
 
 def test_what_the_model_re_reads_of_its_thinking():
-    old, mine = varied(900, 10), varied(700, 20)
-    lone = {"role": "assistant", "content": [{"type": "thinking", "thinking": STUCK}]}
-    body = {"model": "qwen4", "messages": [{"role": "user", "content": "fix the build"}, *thought_step(old, 1),
-                                           *thought_step(STUCK, 2), *thought_step(mine, 3), lone,
+    first, last = varied(900, 10) + "  \n", varied(700, 20)
+    sign = varied(400, 30) + "\n\n → ..→ .." + varied(400, 40)   # the pattern's first sign, as at 13:26 on 19 Dec
+    budget = varied(500, 35) + CA.THINK_STOP_LINE   # ended by the server's budget: long, not stuck
+    nothing = "→ .." * 50 + CA.THINK_STOP_LINE      # stuck from its first character
+    lone = {"role": "assistant", "content": [{"type": "thinking", "thinking": nothing}]}
+    body = {"model": "qwen4", "messages": [{"role": "user", "content": "fix the build"}, *thought_step(first, 1),
+                                           *thought_step(STUCK, 2), *thought_step(sign, 3), *thought_step(budget, 4),
+                                           *thought_step(nothing, 5), *thought_step(last, 6), lone,
                                            {"role": "assistant", "content": "plain words"}, {"role": "user", "content": "go on"}]}
     sent = json.dumps(body)
     out = CA.adapt_request(body)
-    check(thoughts_in(out) == [old, mine, STUCK], f"a thought ended early is left out, unless nothing else is in its "
-                                                  f"message: {[t[:20] for t in thoughts_in(out)]}")
+    check(thoughts_in(out) == [first, "Plan: check the build", varied(400, 30), varied(500, 35), last, nothing],
+          f"healthy thoughts stay to the last space, a stuck one up to the pattern's first sign, one ended early up to that "
+          f"line, one with nothing healthy goes unless its message holds nothing else: {[t[-25:] for t in thoughts_in(out)]}")
     others = lambda b: [(m["role"], [x for x in m["content"] if x.get("type") != "thinking"]  # noqa: E731
                          if isinstance(m["content"], list) else m["content"]) for m in b["messages"]]
     check(others(out) == others(body) and len(out["messages"]) == len(body["messages"]),
           "every word, call and tool answer stays, in order")
     check(json.dumps(body) == sent and CA.adapt_request(out) == out, "the chat Claude Code sent is untouched; twice is once")
-    known = CA.adapt_request(body, thoughts={CA.thought_mark(mine)})
-    check(thoughts_in(known) == [mine, STUCK] and others(known) == others(body),
-          "knowing the thoughts its server wrote, every other one is left out too")
-    check(thoughts_in(CA.adapt_request(body, thoughts=set())) == [STUCK], "a new server: none of the old ones")
     plain = {"model": "qwen4", "messages": [{"role": "user", "content": "hi"},
                                             {"role": "assistant", "content": [{"type": "text", "text": "hey"}]},
                                             {"role": "user", "content": "more"}]}
-    check(CA.adapt_request(plain, thoughts=set()) == CA.adapt_request(plain) == {**plain, "messages": plain["messages"]},
-          "a chat without thinking goes on unchanged")
-    heard = []
-    a = CA.AnswerWatch(heard.append)
-    pieces = ["First the readme.\n", "  Then ünïcödé ✓ 日本語", "", " and spaces at the end  \n"]
-    events = [{"type": "message_start", "message": {"id": "msg_t"}},
-              {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
-              *[{"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": p}} for p in pieces],
-              {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "x"}},
-              {"type": "content_block_stop", "index": 0},
-              {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
-              {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Reading it."}},
-              {"type": "content_block_stop", "index": 1},
-              {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}]
-    for e in events:
-        a.event(e)
-    check(heard == ["".join(pieces)] and a.text == "Reading it.", f"a finished thought is heard once, whole: {heard}")
-    heard.clear()
-    cut = CA.AnswerWatch(heard.append)
-    cut.event(events[1])
-    for _ in range(40):
-        if cut.event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "→ .." * 10}}):
-            cut.cut = True   # what end_thought marks
-    cut.event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": CA.THINK_STOP_LINE}})
-    cut.event(events[-5])
-    check(heard == [] and cut.think.fired, "a thought that was cut is never one to keep")
+    check(CA.adapt_request(plain) == {**plain, "messages": plain["messages"]}, "a chat without thinking goes on unchanged")
+    stuck = lambda t: bool(CA.STUCK_SIGN.search(t))  # noqa: E731
+    check(stuck("→ .." * 2) and stuck("x → ..→ .. y") and stuck("so → . → . → . on") and not stuck("→ .. then → .."),
+          "the pattern twice back to back is the sign; once, or apart, is not")
+    check(not stuck(varied(60_000, 70)) and not any(stuck(t) for t in (
+        "-" * 40, "=" * 40, " " * 40, "." * 12, "*" * 8, "a → b → c → d", "| a | b | c |", "x => y => z", "1, 2, 3, 4, 5",
+        "if (a && (b || c)) { return [[1, 2], [3, 4]]; }", "const f = async () => {};\n\n    await f();\n    await g();\n")),
+        "rules, lines, indents, arrows between words, tables and code are not")
 
 
-def test_relay_keeps_its_servers_thoughts_and_leaves_out_the_rest():
+def test_healthy_thoughts_stay_for_every_server_and_stuck_ones_are_cut_short():
     """Through the relay to the fake server: what reaches the model, step by step, across a new machine."""
     rp = CA.Runpod("fake-runpod-key")
     srv = CA.Server(rp, "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
@@ -3397,40 +3563,40 @@ def test_relay_keeps_its_servers_thoughts_and_leaves_out_the_rest():
             return "".join(b.get("thinking", "") for b in json.loads(text)["content"] if b.get("type") == "thinking")
         datas = [json.loads(d) for d in re.findall(r"^data: (.+)$", text, re.M)]
         return "".join(d["delta"].get("thinking", "") for d in datas if d["type"] == "content_block_delta")
+
+    def turn(thought, then):
+        return [{"role": "assistant", "content": [{"type": "thinking", "thinking": thought}, {"type": "text", "text": "pong"}]},
+                {"role": "user", "content": then}]
     try:
         old = varied(800, 30)
-        before = [{"role": "user", "content": "an older task"},
-                  {"role": "assistant", "content": [{"type": "thinking", "thinking": old}, {"type": "text", "text": "done"}]}]
+        chat = [{"role": "user", "content": "an older task"}, *turn(old, "fix the build")]
         FAKE.think_text = varied(2500, 40)
-        _, _, text = relay_call(relay, [*before, {"role": "user", "content": "fix the build"}], stream=True, key=srv.key)
+        _, _, text = relay_call(relay, chat, stream=True, key=srv.key)
         first = thought_of(text)
-        check(first == FAKE.think_text and FAKE.messages[-1]["thoughts"] == [] and FAKE.messages[-1]["pod"] == "pod1",
-              f"a thought from before this server is left out from the first call: {FAKE.messages[-1]['thoughts']}")
-        chat = [*before, {"role": "user", "content": "fix the build"},
-                {"role": "assistant", "content": [{"type": "thinking", "thinking": first}, {"type": "text", "text": "pong"}]},
-                {"role": "user", "content": "now the tests"}]
+        check(first == FAKE.think_text and FAKE.messages[-1]["thoughts"] == [old] and FAKE.messages[-1]["pod"] == "pod1",
+              "a healthy thought from before this server goes to it too, so it sees that it thinks before it acts")
+        chat += turn(first, "now the tests")
         FAKE.think_text, FAKE.think_loop = "", 1
         _, _, text = relay_call(relay, chat, stream=True, key=srv.key)
         stuck = thought_of(text)
-        check(FAKE.messages[-1]["thoughts"] == [first] and stuck.endswith(CA.THINK_STOP_LINE),
-              "the thought this server wrote goes back to it, exactly as it wrote it")
-        chat += [{"role": "assistant", "content": [{"type": "thinking", "thinking": stuck}, {"type": "text", "text": "pong"}]},
-                 {"role": "user", "content": "and the docs"}]
-        FAKE.think_text = varied(1200, 50)
+        check(FAKE.messages[-1]["thoughts"] == [old, first] and stuck.endswith(CA.THINK_STOP_LINE), "its own come back as it wrote them")
+        chat += turn("Check the docs build " + stuck, "and the docs")
+        FAKE.think_text = varied(600, 50) + "→ ..→ .." + varied(600, 55)   # 19 Dec, 13:26: once inside a healthy thought
         _, kind, text = relay_call(relay, chat, key=srv.key)   # Claude Code's re-send in one piece
-        whole = thought_of(text)
-        check("application/json" in kind and FAKE.messages[-1]["thoughts"] == [first] and whole == FAKE.think_text,
-              f"the stuck one is left out the very next call: {[t[:15] for t in FAKE.messages[-1]['thoughts']]}")
-        chat += [{"role": "assistant", "content": [{"type": "thinking", "thinking": whole}, {"type": "text", "text": "pong"}]},
-                 {"role": "user", "content": "go on"}]
-        relay_call(relay, chat, stream=True, key=srv.key)
-        check(FAKE.messages[-1]["thoughts"] == [first, whole], "an answer handed over whole is kept the same way")
-        srv._delete_current()   # the idle switch-off: the next call wakes a new machine
+        sign = thought_of(text)
+        want = [old, first, "Check the docs build"]
+        check("application/json" in kind and FAKE.messages[-1]["thoughts"] == want and sign == FAKE.think_text,
+              f"the stuck one goes back up to where it got stuck, the very next call: {[t[:25] for t in FAKE.messages[-1]['thoughts']]}")
+        chat += turn(sign, "go on")
+        want += [varied(600, 50)]
         FAKE.think_text = ""
         relay_call(relay, chat, stream=True, key=srv.key)
-        check(FAKE.messages[-1]["pod"] == "pod2" and FAKE.messages[-1]["thoughts"] == [],
-              f"a new machine re-reads the chat without the old thoughts: {FAKE.messages[-1]['pod']} "
-              f"{len(FAKE.messages[-1]['thoughts'])}")
+        check(FAKE.messages[-1]["thoughts"] == want and FAKE.messages[-1]["pod"] == "pod1",
+              "and so does the one with its first sign, on the same server, before it can spread")
+        srv._delete_current()   # the idle switch-off: the next call wakes a new machine
+        relay_call(relay, chat, stream=True, key=srv.key)
+        check(FAKE.messages[-1]["pod"] == "pod2" and FAKE.messages[-1]["thoughts"] == want,
+              f"a new machine re-reads just the same: {FAKE.messages[-1]['pod']} {len(FAKE.messages[-1]['thoughts'])}")
         check(all(m["results"] == 0 and m["last"] for m in FAKE.messages) and "pong" in FAKE.messages[-1]["convo"],
               "and the words of every answer still reach it")
     finally:
@@ -3441,8 +3607,8 @@ def test_relay_keeps_its_servers_thoughts_and_leaves_out_the_rest():
 
 
 def test_real_claude_code_gets_back_the_thought_the_relay_kept():
-    """The real Claude Code puts each thought back into the chat exactly as it streamed in, so the one
-    the server wrote matches its fingerprint and goes back to the model; the one that was cut does not."""
+    """The real Claude Code puts each thought back into the chat exactly as it streamed in: a healthy one
+    goes back to the model whole, one that got stuck only up to the pattern's first sign."""
     repo = git_repo("thought-repo", {"README.md": "hi\n"})
     relay = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")
     env = CA.lane_env(relay.url, "k", "qwen4", 131072, "server")
@@ -3468,6 +3634,13 @@ def test_real_claude_code_gets_back_the_thought_the_relay_kept():
         check(r.returncode == 0 and len(main) == 2 and main[1]["results"] == 1 and main[1]["thoughts"] == []
               and len(FAKE.controls) == 1, f"a cut thought never goes back: rc {r.returncode} "
                                            f"{[len(t) for t in (main[1]['thoughts'] if len(main) > 1 else [])]}")
+        FAKE.messages.clear()
+        FAKE.think_text = varied(300, 80) + "→ ..→ .." + varied(300, 85)
+        FAKE.script = [("Bash", {"command": "echo more", "description": "say more"})]
+        r = run("say more")
+        main = [m for m in FAKE.messages if m.get("tools")]
+        check(r.returncode == 0 and len(main) == 2 and main[1]["results"] == 1 and main[1]["thoughts"] == [varied(300, 80)]
+              and len(FAKE.controls) == 1, f"one with the pattern's first sign goes back up to it: rc {r.returncode} {len(main)}")
     finally:
         FAKE.think_text, FAKE.think_loop = "", 0
         relay.close()
@@ -3485,6 +3658,7 @@ if __name__ == "__main__":
                test_saved_model_is_put_back,
                test_any_hugging_face_model_is_sized_from_its_files, test_system_messages_are_folded_into_user_turns,
                test_a_loop_is_counted_only_when_the_call_and_its_answer_repeat,
+               test_a_circle_of_steps_counts_like_one_repeated_step,
                test_pdfs_and_pictures_reach_the_model_server,
                test_relay_turns_pictures_into_a_note_when_the_server_cannot_see,
                test_ask_end_to_end_starts_leases_answers_and_deletes, test_full_market_falls_back_to_the_next_card,
@@ -3521,12 +3695,14 @@ if __name__ == "__main__":
                test_driven_session_sleeps_when_idle_and_wakes_for_the_same_chat,
                test_continue_goes_on_with_the_same_chat_on_a_new_server,
                test_relay_notes_a_repeat_and_ends_the_tenth_itself, test_real_claude_code_ends_a_looping_turn,
+               test_real_claude_code_ends_a_turn_going_round_two_steps,
                test_a_stuck_thought_is_spotted_the_way_the_backtest_found,
                test_relay_ends_a_stuck_thought_and_the_answer_still_arrives,
                test_phone_hears_when_a_task_stops_and_how_it_goes,
+               test_when_the_runpod_credit_runs_out_it_says_so,
                test_real_claude_code_tells_the_phone_how_its_turn_ended,
                test_what_the_model_re_reads_of_its_thinking,
-               test_relay_keeps_its_servers_thoughts_and_leaves_out_the_rest,
+               test_healthy_thoughts_stay_for_every_server_and_stuck_ones_are_cut_short,
                test_real_claude_code_gets_back_the_thought_the_relay_kept):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)

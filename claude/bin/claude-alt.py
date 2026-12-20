@@ -31,16 +31,16 @@ What these sessions do not have (Anthropic's rules, nothing here can change them
 Control (it only works on Anthropic's own servers) and auto mode (its safety check would run
 on the other model). A driven session runs commands without asking (The owner's choice, 17 Dec); the owner's
 deny rules and guard hooks still apply. Web search goes through Exa's free search server, and
-pictures and PDFs reach the model (plan step 3h). A model that repeats one tool call and gets the
-same answer is told so from the 5th time, and its turn ends at the 10th (plan step 3k). A model call
-the line cuts before its answer starts (a wifi drop) is sent again for up to 7 minutes, and no
-internet never ends the server's lease (19 Dec). An answer Claude Code asks for in one piece (its
-re-send after a cut) is streamed from the server and handed over whole, since Runpod's proxy cuts
-any answer that sends nothing for 2 minutes (19 Dec). A thought that starts repeating itself is
-ended within seconds and the model goes on to act, and the owner's phone hears when a task the owner sent from it
-stops without a reply, plus a progress line every 30 minutes while it runs (plan step 3p). What
-the model re-reads of its own thinking leaves out the thoughts that were ended early and those from
-before its server started (plan step 3q).
+pictures and PDFs reach the model (plan step 3h). A model that goes round the same step, or up to 5
+of them, and gets the same answers is told so from the 5th round, and its turn ends at the 10th (plan
+steps 3k and 3r). A model call the line cuts before its answer starts (a wifi drop) is sent again for
+up to 7 minutes, and no internet never ends the server's lease (19 Dec). An answer Claude Code asks
+for in one piece (its re-send after a cut) is streamed from the server and handed over whole, since
+Runpod's proxy cuts any answer that sends nothing for 2 minutes (19 Dec). A thought that starts
+repeating itself is ended within seconds and the model goes on to act, and the owner's phone hears when a task
+The owner sent from it stops without a reply, plus a progress line every 30 minutes while it runs (plan step
+3p), which says so when half or more of its steps were repeats. Of its own past thoughts the model
+re-reads each one up to where it got stuck or was ended early (plan steps 3q and 3r).
 Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, no money).
 """
 import argparse
@@ -151,6 +151,11 @@ THINK_STOP_LINE = " Considering the limited time by the user, I have to give the
 STOP_GRACE_SEC = float(os.environ.get("CLAUDE_ALT_STOP_GRACE_SEC", "120"))
 PROGRESS_SEC = float(os.environ.get("CLAUDE_ALT_PROGRESS_SEC", "1800"))
 WATCH_SEC = float(os.environ.get("CLAUDE_ALT_WATCH_SEC", "10"))
+# The progress line also says when half or more of its steps were repeats (plan 3r): on 20 Dec the
+# phone got five "still working" lines while two steps went round. It catches the circles the loop
+# stop lets pass, those whose answers differ a little each time. On 790 half-hours of the owner's chats it
+# would have said so in the 17 that were loops and in one that was not.
+CIRCLE_MIN = 10   # fewer steps than this say nothing about a circle
 
 # Server models. ctx is the context the server allocates; VRAM sums: weights + KV cache (q8_0) + ~2 GB.
 # Qwen 3.8 27B has 16 full-attention layers of 64 (the rest are linear), so its KV cache is small:
@@ -337,6 +342,14 @@ def restore_saved_model(before):
 
 
 # --------------------------------------------------------------------------- Runpod
+
+# The owner's credit ran out on 20 Dec: Runpod stopped the machine (its docs: at zero balance running pods are
+# stopped, and one without a network volume is terminated), its proxy then answered 404, and each new
+# rental 402 "balance is too low". The phone only heard "HTTP 404". Our key cannot read the balance (403).
+CREDIT_OUT = "Your Runpod credit ran out. Add credit at console.runpod.io/user/billing, then try again."
+SERVER_STOPPED = ("Runpod stopped its server, which is what happens when the Runpod credit runs out "
+                  "(check console.runpod.io/user/billing)")
+
 
 class RunpodNoAnswer(RuntimeError):
     """Runpod's API gave no usable answer: no internet, a DNS failure, a timeout, a cut line."""
@@ -666,6 +679,8 @@ class Server:
             except RuntimeError as e:
                 last_error = str(e)
                 log("create_failed", gpu=gpu["id"], cloud=gpu["cloud"], error=last_error[:200])
+                if " -> 402: " in last_error:
+                    return f"claude-alt: {CREDIT_OUT}"   # no other card will start either (20 Dec: it tried all 7)
                 continue
             machines += 1
             self.gpu = gpu
@@ -1093,6 +1108,10 @@ def progress_line(t, now, busy_for):
     since = "since your message" if t["line_at"] == t["since"] else "since the last update"
     lines = [f"⏳ Alt is still working on your message ({_span(now - t['since'])} so far).",
              f"• {_count(sum(t['steps'].values()), 'step')} {since}" + (f": {kinds}" if kinds else "")]
+    total, different = sum(t["steps"].values()), len(t["different"])
+    if total >= CIRCLE_MIN and different * 2 <= total:
+        lines.append(f"• ⚠️ Only {different} of those steps {'was' if different == 1 else 'were'} different, so it may be going "
+                     "in circles. To stop it, press Esc in its window on the laptop.")
     if t["cuts"]:
         lines.append(f"• {_count(t['cuts'], 'stuck thought')} cut short")
     if busy_for >= 300:
@@ -1295,8 +1314,14 @@ def _media(blocks, images):
 # 4 times), a step counts only when its call AND its answer repeat, so polling whose answer changes
 # and tests re-run after an edit never count. From the 5th repeat the answer carries a note; at the
 # 10th the relay ends the turn itself.
+# Circles (plan 3r): on 20 Dec two steps took turns, the same edit and check, then the same look at the
+# file, 300 times in 2 h 50 min, and a rule that sees one step in a row never counted. Now up to
+# LOOP_STEPS steps going round count the same way, one whole round as one repeat, which is Gemini CLI's
+# rule since July (cycles of 1 to 5 calls, 5 rounds). Replayed on 114,890 steps of the owner's chats, the stop
+# fires only on those two loops.
 LOOP_NOTE_AT = 5
 LOOP_STOP_AT = 10
+LOOP_STEPS = 5
 
 
 def _step_key(call_msg, answer_msg):
@@ -1308,49 +1333,77 @@ def _step_key(call_msg, answer_msg):
     return json.dumps([calls, answers], sort_keys=True) if calls and answers else None
 
 
-def repeat_run(msgs):
-    """The latest steps in a row in which the model made the same tool call(s) and got the same
-    answer(s): the positions of the user messages holding those answers, oldest first. Claude Code's
-    mid-conversation system messages are skipped; a message without a tool answer (The owner's) ends it."""
+def _steps_back(msgs):
+    """The tool steps since the owner's last message, newest first: (position of the user message holding the
+    answers, _step_key). Claude Code's mid-conversation system messages are skipped."""
     def back(i):
         while i >= 0 and isinstance(msgs[i], dict) and msgs[i].get("role") == "system":
             i -= 1
         return i
 
-    run, key, i = [], None, back(len(msgs) - 1)
+    i = back(len(msgs) - 1)
     while i >= 1 and isinstance(msgs[i], dict) and msgs[i].get("role") == "user":
         j = back(i - 1)
         if j < 0 or not isinstance(msgs[j], dict) or msgs[j].get("role") != "assistant":
-            break
-        k = _step_key(msgs[j], msgs[i])
-        if k is None or (key is not None and k != key):
-            break
-        key = k
-        run.append(i)
+            return
+        key = _step_key(msgs[j], msgs[i])
+        if key is None:
+            return
+        yield i, key
         i = back(j - 1)
-    return run[::-1]
 
 
-def loop_note(count):
-    return (f"<system-reminder>claude-alt: this same tool call has now returned this same result {count} times in a "
-            "row. Repeating it will not change the result. Stop and think about why, then change your approach, "
+def repeat_run(msgs):
+    """(rounds, steps): the newest steps going round in the same circle, the same tool call(s) with the
+    same answer(s) each time: one step again and again, or up to LOOP_STEPS of them taking turns.
+    rounds: for each whole round, oldest first, the position of the user message that ended it. steps:
+    how many steps a round has, the fewest that reach LOOP_NOTE_AT rounds, else 1. A message without a
+    tool answer (The owner's) ends the circle."""
+    found, more, single = [], _steps_back(msgs), []
+
+    def key(n):   # the n-th newest step, read only when asked for
+        while len(found) <= n:
+            step = next(more, None)
+            if step is None:
+                return None
+            found.append(step)
+        return found[n][1]
+
+    for steps in range(1, LOOP_STEPS + 1):
+        if key(steps - 1) is None:
+            break
+        n = steps   # how many of the newest steps are in this circle
+        while key(n) is not None and key(n) == key(n - steps):
+            n += 1
+        rounds = [found[n - r * steps][0] for r in range(1, n // steps + 1)]
+        if len(rounds) >= LOOP_NOTE_AT:
+            return rounds, steps
+        single = single or rounds
+    return single, 1
+
+
+def loop_note(count, steps=1):
+    what, it = ("this same tool call has now returned this same result", "it") if steps == 1 else (
+        f"you are going round in a circle: the same {steps} steps have now given the same results", "them")
+    return (f"<system-reminder>claude-alt: {what} {count} times in a "
+            f"row. Repeating {it} will not change the result. Stop and think about why, then change your approach, "
             f"or tell the user what is blocking you. At {LOOP_STOP_AT} in a row this turn is ended.</system-reminder>")
 
 
 def note_repeats(msgs):
-    """From the LOOP_NOTE_AT-th repeated answer on, each one carries loop_note, on its last tool
-    answer. Worked out again from Claude Code's history on every call, so each note stays the same
-    from one call to the next and the server's cache of the conversation holds."""
-    run = repeat_run(msgs)
-    if len(run) < LOOP_NOTE_AT:
+    """From the LOOP_NOTE_AT-th round on, the answer that ends each round carries loop_note, on its
+    last tool answer. Worked out again from Claude Code's history on every call, so each note stays the
+    same from one call to the next and the server's cache of the conversation holds."""
+    rounds, steps = repeat_run(msgs)
+    if len(rounds) < LOOP_NOTE_AT:
         return msgs
     msgs = list(msgs)
-    for count, i in enumerate(run, 1):
+    for count, i in enumerate(rounds, 1):
         if count < LOOP_NOTE_AT:
             continue
         content = _blocks(msgs[i].get("content"))
         last = max(n for n, b in enumerate(content) if b.get("type") == "tool_result")
-        answer, note = dict(content[last]), loop_note(count)
+        answer, note = dict(content[last]), loop_note(count, steps)
         inner = answer.get("content")
         answer["content"] = (inner + [{"type": "text", "text": note}] if isinstance(inner, list)
                              else f"{inner or ''}\n\n{note}")
@@ -1358,8 +1411,11 @@ def note_repeats(msgs):
     return msgs
 
 
-LOOP_STOP_TEXT = ("⏸ claude-alt stopped a loop: the same tool call came back with the same result {n} times in a row, "
-                  "so this turn ended here instead of running it again. Nothing else was changed. Reply to continue.")
+def loop_stop_text(n, steps=1):
+    what, it = ("the same tool call came back with the same result", "it") if steps == 1 else (
+        f"the same {steps} steps went round with the same results", "them")
+    return (f"⏸ claude-alt stopped a loop: {what} {n} times in a row, "
+            f"so this turn ended here instead of running {it} again. Nothing else was changed. Reply to continue.")
 
 
 def send_text_answer(h, body, text, size):
@@ -1491,15 +1547,13 @@ class ThinkWatch:
 class AnswerWatch:
     """One answer as it passes through the relay (plan 3p): its id, its thinking (watched for a
     loop), the tools it calls, its words and how it ended. event() is True the moment the thinking
-    is found stuck. on_thought(text) hears each thinking block that ends without having been cut,
-    exactly as Claude Code puts it back into the chat (plan 3q)."""
+    is found stuck. calls holds each tool call whole, its name and what it was given, beside its name
+    in tools (plan 3r)."""
 
-    def __init__(self, on_thought=None):
+    def __init__(self):
         self.id = self.stop = self.error = None
-        self.tools, self.text, self.cut = [], "", False
+        self.tools, self.calls, self.text, self.cut = [], [], "", False
         self.think = ThinkWatch()
-        self.on_thought = on_thought
-        self.thought = None   # the thinking block coming in now, None outside one
 
     def event(self, ev):
         kind = ev.get("type") if isinstance(ev, dict) else None
@@ -1507,21 +1561,17 @@ class AnswerWatch:
             self.id = (ev.get("message") or {}).get("id")
         elif kind == "content_block_start":
             block = ev.get("content_block") or {}
-            self.thought = (block.get("thinking") or "") if block.get("type") == "thinking" else None
             if block.get("type") == "tool_use":
                 self.tools.append(str(block.get("name") or ""))
+                self.calls.append(self.tools[-1] + (json.dumps(block["input"]) if block.get("input") else ""))
         elif kind == "content_block_delta":
             delta = ev.get("delta") or {}
             if delta.get("type") == "thinking_delta":
-                if self.thought is not None:
-                    self.thought += delta.get("thinking") or ""
                 return self.think.feed(delta.get("thinking") or "")
             if delta.get("type") == "text_delta" and len(self.text) <= FINAL_KEEP:
                 self.text += delta.get("text") or ""
-        elif kind == "content_block_stop":
-            if self.thought is not None and self.on_thought and not (self.cut or self.think.fired):
-                self.on_thought(self.thought)
-            self.thought = None
+            if delta.get("type") == "input_json_delta" and self.calls:
+                self.calls[-1] += delta.get("partial_json") or ""
         elif kind == "message_delta":
             self.stop = (ev.get("delta") or {}).get("stop_reason") or self.stop
         elif kind == "error":
@@ -1539,39 +1589,55 @@ class AnswerWatch:
             return False
 
 
-def thought_mark(text):
-    """A thought's fingerprint: the relay keeps these, never the thoughts (plan 3q)."""
-    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+# The first sign of a stuck thought (plan 3r): four symbols or spaces, not four of the same, twice back
+# to back. In the owner's chat's 664 thoughts from before the slide of 19 Dec, 2 have one.
+STUCK_SIGN = re.compile(r"(?!(.)\1{3})([^\w\n]{4})\2")
 
 
-def clean_thinking(msgs, thoughts=None):
-    """What the model re-reads of its own thinking (plan 3q, 20 Dec). Qwen 4 re-reads every thought
-    it ever wrote (its preserve_thinking is on by default), so a stuck pattern in one it re-reads
-    makes the next one stick sooner: on 20 Dec the thoughts the relay cut stayed in, 14 of 15
-    thoughts stuck, and the cut point fell from about 1,100 to 450 characters; on 19 Dec the pattern
-    grew thought by thought in uncut ones for 25 minutes before the first stuck one, and those were
-    all still there when the first thought of 20 Dec stuck.
-    Left out: a thought ended early (it holds THINK_STOP_LINE: the relay cut it, or it ran into the
-    server's budget), and, with thoughts, every thought whose fingerprint is not in it. The relay keeps
-    the fingerprints of the thoughts its current server wrote, so the rest are from before that
-    server started, when it re-reads the whole chat anyway: leaving them out costs no time. A message
-    that would be left empty stays whole."""
-    stop = THINK_STOP_LINE.strip()
+def healthy_part(thought):
+    """A thought up to where it went wrong: the stuck pattern's first sign, or the line it was ended
+    early with (THINK_STOP_LINE). A healthy one comes back as it is."""
+    sign = STUCK_SIGN.search(thought)
+    ends = [i for i in (sign.start() if sign else -1, thought.find(THINK_STOP_LINE.strip())) if i >= 0]
+    return thought[:min(ends)].rstrip() if ends else thought
+
+
+def clean_thinking(msgs):
+    """What the model re-reads of its own thinking (plans 3q and 3r): each thought up to where it went
+    wrong. Qwen 4 re-reads every thought it ever wrote (its preserve_thinking is on by default) and
+    copies what it sees, in two ways:
+    - the stuck pattern: on 19 Dec it first came once inside one thought, then 5, 6, 4, 7, 18, 19, 19
+      and 120 times in the next ones, until one never ended;
+    - not thinking: its template shows a past step without a thought as <think></think>. Plan 3q left
+      out every cut thought and every one from before the current machine, the model then thought once in
+      about 950 steps, and both circles of plans 3k and 3r came while it was not thinking.
+    Measured live with the owner's own past requests (20 Dec, A40). Healthy thoughts, all left out: 0 of 16 next
+    steps began with a thought; kept: 16 of 16. The slide of 19 Dec, every thought whole: 10 of 10 next
+    ones had the pattern; the bad ones left out: 10 of 10 steps without a thought; each up to its first
+    sign: 10 of 10 with one, 7 of them healthy. The morning of 20 Dec, when all 12 real ones got stuck:
+    10 of 10 healthy.
+    So the healthy part stays, for every machine. It comes from the text alone, so it is the same on every
+    call and the server's cache holds. A thought with no healthy part is left out, unless nothing else is
+    in its message."""
     out = []
     for m in msgs:
         content = m.get("content") if isinstance(m, dict) and m.get("role") == "assistant" else None
         if isinstance(content, list):
-            rest = [b for b in content
-                    if not (isinstance(b, dict) and b.get("type") == "thinking" and (
-                        stop in (b.get("thinking") or "")
-                        or (thoughts is not None and thought_mark(b.get("thinking") or "") not in thoughts)))]
-            if rest and len(rest) < len(content):
+            rest = []
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "thinking" and b.get("thinking"):
+                    part = healthy_part(b["thinking"])
+                    if not part.strip():
+                        continue
+                    b = b if part == b["thinking"] else {**b, "thinking": part}
+                rest.append(b)
+            if rest and rest != content:
                 m = {**m, "content": rest}
         out.append(m)
     return out
 
 
-def adapt_request(body, dropped=frozenset(), images=True, thoughts=None):
+def adapt_request(body, dropped=frozenset(), images=True):
     """What the relay changes in a /v1/messages body so an open model server takes it:
     - tool search answered here, as Anthropic's server would: a tool marked defer_loading goes up
       only once a tool_reference names it, without the flag (so the placeholder never does), and
@@ -1581,14 +1647,14 @@ def adapt_request(body, dropped=frozenset(), images=True, thoughts=None):
       refused earlier in this session (dropped) left out;
     - each PDF sent as its text, and pictures as a note when the server cannot see (images False);
     - mid-conversation system messages folded (fold_system_messages);
-    - from the 5th identical tool call with the same answer in a row, a note in that answer
-      (note_repeats, plan 3k);
-    - thoughts ended early left out, and so is every thought its current server did not write, when
-      thoughts holds the fingerprints of those it did (clean_thinking, plan 3q)."""
+    - from the 5th round of the same step(s) with the same answer(s), a note in the answer that ends
+      the round (note_repeats, plans 3k and 3r);
+    - each past thought sent up to where it got stuck or was ended early (clean_thinking, plans 3q
+      and 3r)."""
     body = dict(body)
     body.pop("context_management", None)
     if isinstance(body.get("messages"), list):
-        body["messages"] = note_repeats(clean_thinking(body["messages"], thoughts))
+        body["messages"] = note_repeats(clean_thinking(body["messages"]))
     msgs = body.get("messages")
     refs, defs = _tool_refs(msgs), {}
     if isinstance(body.get("tools"), list):
@@ -1651,14 +1717,14 @@ class Relay:
     not supported" answer turns pictures into a note for the rest of the session and sends again
     (at most twice in all), so one picture can never end a session. In a driven session the server's
     machine is off while idle, and the next model call wakes it first (Server.ensure, plan 3j). A
-    model stuck repeating one tool call is told from the 5th repeat and stopped at the 10th (plan 3k).
+    model going round the same step(s) is told from the 5th round and stopped at the 10th (plans 3k, 3r).
     A model call that cannot reach the server, or that Runpod's proxy gave up on (524), goes again
     while nothing of the answer has gone out, for up to RELAY_RETRY_SEC (19 Dec). A model call that
     asks for its answer in one piece is streamed from the server and handed over whole
     (one_piece_answer), so a cut while it comes in is sent again too. A thought stuck repeating
     itself is ended by the server at the relay's word (end_thought), and a task the owner sent from the owner's
     phone is reported to it when it stops and every PROGRESS_SEC while it runs (plan 3p). The model
-    re-reads only the thoughts its current server wrote, none that were ended early (plan 3q)."""
+    re-reads each of its past thoughts up to where it got stuck or was ended early (plans 3q, 3r)."""
 
     def __init__(self, upstream, images=True, server=None):
         self.upstream = upstream.rstrip("/")
@@ -1669,7 +1735,6 @@ class Relay:
         self.task = None          # the task the owner's newest phone message started (task_call), plan 3p
         self.calls = 0            # main-conversation model calls on their way
         self.call_at = 0.0        # when the newest of them began
-        self.marks = (None, set())   # (server, fingerprints of the thoughts it wrote): thought_marks, plan 3q
         self.tlock = threading.Lock()
         self._quit = threading.Event()
         relay = self
@@ -1719,7 +1784,8 @@ class Relay:
                 return self._send(h, data, srv.url)
             url, problem = srv.ensure((lambda why: self.tell_phone(data, why, h)) if self.phone else None)
             if problem:
-                h.failed = "its server could not start"
+                h.failed = "its server could not start" + (
+                    ": the Runpod credit ran out (console.runpod.io/user/billing)" if CREDIT_OUT in problem else "")
                 return send_error(h, 503, "api_error", problem)
             try:
                 return self._send(h, data, url, body)
@@ -1747,7 +1813,7 @@ class Relay:
             self.call_at = now = time.time()
             if hit and (self.task is None or self.task["msg"] != hit[1]):
                 self.task = {"chat": hit[0], "msg": hit[1], "since": now, "line_at": now, "reply_at": None,
-                             "steps": Counter(), "cuts": 0, "note": "", "final": "", "since_reply": None,
+                             "steps": Counter(), "different": set(), "cuts": 0, "note": "", "final": "", "since_reply": None,
                              "end": None, "stop": None, "why": None, "done": False}
         return True
 
@@ -1763,9 +1829,10 @@ class Relay:
             t["end"] = time.time()
             if answer is not None and answer.stop:
                 t["stop"], t["why"] = answer.stop, ("its server reported an error" if answer.stop == "error" else None)
-                for name in answer.tools:
+                for name, call in zip(answer.tools, answer.calls):
                     if not PHONE_REPLY.match(name):
                         t["steps"][TOOL_KINDS.get(name, "other step")] += 1
+                        t["different"].add(hashlib.sha1(call.encode("utf-8", "replace")).digest())
                 if any(PHONE_REPLY.match(name) for name in answer.tools):
                     t["reply_at"], t["since_reply"] = t["end"], 0   # answers since its last reply to the phone
                 elif t["since_reply"] is not None:
@@ -1806,20 +1873,10 @@ class Relay:
             elif (self.calls or t["stop"] == "tool_use") and now - max(t["line_at"], t["reply_at"] or 0) >= PROGRESS_SEC:
                 busy_for = now - (self.call_at if self.calls else t["end"] or now)
                 text, kind = progress_line(t, now, busy_for), "progress"
-                t["line_at"], t["steps"], t["cuts"] = now, Counter(), 0
+                t["line_at"], t["steps"], t["different"], t["cuts"] = now, Counter(), set(), 0
             chat = t["chat"]
         if text:
             log("phone_line", kind=kind, sent=telegram_send(chat, text))
-
-    def thought_marks(self):
-        """The fingerprints of the thoughts the current server wrote (plan 3q). A new machine (a
-        start, or a wake after the idle switch-off) begins with none, so the thoughts from before it
-        are left out of what the model re-reads; it re-reads the whole chat then anyway."""
-        key = self.server.pod_id if self.server else None
-        with self.tlock:
-            if self.marks[0] != key:
-                self.marks = (key, set())
-            return self.marks[1]
 
     def end_thought(self, scheme, netloc, prefix, headers, answer):
         """Ask llama.cpp to end a thought stuck repeating itself: it writes THINK_STOP_LINE and the end
@@ -1845,20 +1902,23 @@ class Relay:
         threading.Thread(target=go, daemon=True).start()
 
     def stop_loop(self, h, body, size):
-        """At the LOOP_STOP_AT-th identical tool call with the same answer, end the turn here: nothing
-        reaches the server (so nothing wakes it), and the owner's phone hears why once. True when it did."""
+        """At the LOOP_STOP_AT-th round of the same step(s) with the same answer(s), end the turn here:
+        nothing reaches the server (so nothing wakes it), and the owner's phone hears why once. True when it did."""
         msgs = body.get("messages")
-        run = repeat_run(msgs) if isinstance(msgs, list) else []
-        if len(run) == LOOP_NOTE_AT:
-            log("loop_note", repeats=len(run))
-        if len(run) < LOOP_STOP_AT:
+        rounds, steps = repeat_run(msgs) if isinstance(msgs, list) else ([], 1)
+        n = len(rounds)
+        if n == LOOP_NOTE_AT and not any(isinstance(m, dict) and m.get("role") == "assistant" for m in msgs[rounds[-1]:]):
+            log("loop_note", repeats=n, steps=steps)   # its round has just ended: once, not again on the next one's steps
+        if n < LOOP_STOP_AT:
             return False
-        log("loop_stop", repeats=len(run))
-        send_text_answer(h, body, LOOP_STOP_TEXT.format(n=len(run)), size)
+        log("loop_stop", repeats=n, steps=steps)
+        send_text_answer(h, body, loop_stop_text(n, steps), size)
         chat = phone_chat(body, anywhere=True) if self.phone else None
         if chat:
-            telegram_send(chat, f"⏸️ Alt stopped a loop: it made the same call {len(run)} times in a row and got the "
-                                "same answer every time, so it stopped instead of going on. Nothing else changed. "
+            did = f"it made the same call {n} times in a row" if steps == 1 else f"it went round the same {steps} steps {n} times"
+            telegram_send(chat, f"⏸️ Alt stopped a loop: {did} and got the same "
+                                f"{'answer' if steps == 1 else 'answers'} every time, so it stopped instead of going on. "
+                                "Nothing else changed. "
                                 f"Reply here to continue. The server switches off after {IDLE_MIN:g} idle minutes.")
             with self.tlock:
                 if self.task:
@@ -1894,15 +1954,13 @@ class Relay:
         one_piece = model_call and not body.get("stream")   # Claude Code's re-send without streaming, or a side call
         resends = tries = 0
         while True:
-            marks = self.thought_marks() if isinstance(body, dict) else None   # plan 3q
-            keep = (lambda text, marks=marks: marks.add(thought_mark(text))) if marks is not None else None
-            watch = h.answer = AnswerWatch(keep) if model_call else None   # each try is a new answer (plan 3p)
+            watch = h.answer = AnswerWatch() if model_call else None   # each try is a new answer (plan 3p)
 
             def seen(event, watch=watch):
                 if watch is not None and watch.event(event):
                     self.end_thought(scheme, netloc, prefix, headers, watch)
             if isinstance(body, dict):
-                req = adapt_request(body, self.dropped, self.images, marks)
+                req = adapt_request(body, self.dropped, self.images)
                 if one_piece:
                     req["stream"] = True   # the server streams it; Claude Code still gets it whole
                 if model_call:   # a running thought can be ended only when its call arms that (plan 3p)
@@ -1951,6 +2009,7 @@ class Relay:
                     log("relay_recovered", tries=tries, status=resp.status, seconds=round(time.time() - t0, 1))
                 if model_call and payload is not None and resp.status >= 400:
                     h.failed = (f"its server did not answer in time (HTTP {resp.status})" if resp.status in RETRY_STATUSES
+                                else SERVER_STOPPED if resp.status == 404 and self.server and not self.server._running()
                                 else f"its server answered with an error (HTTP {resp.status})")
                 sent = True   # from here Claude Code has the start of the answer: never send it again
                 h.send_response(resp.status)
