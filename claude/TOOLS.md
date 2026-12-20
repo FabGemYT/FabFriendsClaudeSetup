@@ -1171,6 +1171,15 @@ Use the built-in Claude Code capabilities, and respect where they stop:
     runs. Claude Code 2.1.353 retries an answer cut at the limit at once with 128,000 tokens, three
     times, then gives up. Live (A40, $0.04): both server settings, and `reasoning_end` through
     Runpod's proxy on `/v1/messages`, work.
+  - **What the model re-reads of its thinking (20 Dec, plan 3q).** Qwen 4 keeps `preserve_thinking`
+    on by default: every past thought goes back to it on every call (measured: what it re-read grew
+    by each whole answer, thinking included, across the owner's messages too). The thoughts the relay cut
+    stayed in and made the next one stick sooner (14 of 15 stuck, the cut point falling from about
+    1,100 to 450 characters). The relay now leaves out of each request every thought holding Qwen's
+    early-stop line and every thought its current machine did not write (fingerprints per machine; a
+    new machine starts with none and re-reads the chat anyway). Dropping old thinking at each new
+    message instead would make llama.cpp re-read the last task first: v1.2.0 keeps a checkpoint just
+    before every prompt's end, 32 per slot, older ones thinned to one per 8,192 tokens.
   - **Studio (`claude-alt studio`, 16 Dec, the owner's decision; plan step 6).** The owner's own uncensored images
     and clips with sound from Telegram, no Claude in the loop: `bin/claude-alt-studio.py` (loaded by
     `claude-alt.py`, standard library only), started by hand from any folder; the bot is served

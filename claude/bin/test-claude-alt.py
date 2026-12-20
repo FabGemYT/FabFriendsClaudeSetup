@@ -555,6 +555,9 @@ class Handler(BaseHTTPRequestHandler):
                                   "last": text_of((msgs[-1] if msgs else {}).get("content"))[:160],
                                   "pod": re.match(r"^/proxy/([^/-]+)", self.path).group(1),
                                   "convo": " ".join(text_of(m.get("content")) for m in msgs),
+                                  "thoughts": [b.get("thinking") for m in msgs if m.get("role") == "assistant"
+                                               and isinstance(m.get("content"), list) for b in m["content"]
+                                               if isinstance(b, dict) and b.get("type") == "thinking"],
                                   "extra": body.get("extra_params"), "at": time.time()})
             # Only the main conversation (it offers tools) follows the script; Claude Code's side
             # requests (titles, summaries) carry no tools and always get plain text.
@@ -3000,13 +3003,13 @@ def test_continue_goes_on_with_the_same_chat_on_a_new_server():
     check(FAKE.pods == {}, "every machine deleted")
 
 
-def relay_call(relay, msgs, stream=False):
+def relay_call(relay, msgs, stream=False, key="k"):
     """One model call through the relay, as Claude Code makes it: (status, content type, text)."""
     body = json.dumps({"model": "qwen4", "max_tokens": 64, "stream": stream, "messages": msgs,
                        "tools": [{"name": "Bash", "description": "run a command", "input_schema": {
                            "type": "object", "properties": {"command": {"type": "string"}}}}]}).encode()
     req = urllib.request.Request(relay.url + "/v1/messages?beta=true", data=body,
-                                 headers={"content-type": "application/json", "authorization": "Bearer k"})
+                                 headers={"content-type": "application/json", "authorization": f"Bearer {key}"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return r.status, r.headers.get("content-type") or "", r.read().decode("utf-8")
 
@@ -3313,6 +3316,163 @@ def test_real_claude_code_tells_the_phone_how_its_turn_ended():
         phone_env.unlink(missing_ok=True)
 
 
+# ---- what the model re-reads of its own thinking (plan 3q, 20 Dec): Qwen 4 re-reads every thought it
+# ever wrote, so the stuck ones the relay cut, and yesterday's slowly stuck ones, primed each new one.
+STUCK = "Plan: check the build " + "→ .." * 300 + CA.THINK_STOP_LINE   # a thought the relay had ended
+
+
+def thought_step(thought, n):
+    """One step of a turn: the model's thought, words and call, then the tool's answer."""
+    return [{"role": "assistant", "content": [{"type": "thinking", "thinking": thought, "signature": ""},
+                                              {"type": "text", "text": f"Step {n}."},
+                                              {"type": "tool_use", "id": f"toolu_{n}", "name": "Bash",
+                                               "input": {"command": f"npm run step{n}"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_{n}", "content": f"done {n}"}]}]
+
+
+def thoughts_in(body):
+    return [b["thinking"] for m in body["messages"] if m.get("role") == "assistant" and isinstance(m.get("content"), list)
+            for b in m["content"] if b.get("type") == "thinking"]
+
+
+def test_what_the_model_re_reads_of_its_thinking():
+    old, mine = varied(900, 10), varied(700, 20)
+    lone = {"role": "assistant", "content": [{"type": "thinking", "thinking": STUCK}]}
+    body = {"model": "qwen4", "messages": [{"role": "user", "content": "fix the build"}, *thought_step(old, 1),
+                                           *thought_step(STUCK, 2), *thought_step(mine, 3), lone,
+                                           {"role": "assistant", "content": "plain words"}, {"role": "user", "content": "go on"}]}
+    sent = json.dumps(body)
+    out = CA.adapt_request(body)
+    check(thoughts_in(out) == [old, mine, STUCK], f"a thought ended early is left out, unless nothing else is in its "
+                                                  f"message: {[t[:20] for t in thoughts_in(out)]}")
+    others = lambda b: [(m["role"], [x for x in m["content"] if x.get("type") != "thinking"]  # noqa: E731
+                         if isinstance(m["content"], list) else m["content"]) for m in b["messages"]]
+    check(others(out) == others(body) and len(out["messages"]) == len(body["messages"]),
+          "every word, call and tool answer stays, in order")
+    check(json.dumps(body) == sent and CA.adapt_request(out) == out, "the chat Claude Code sent is untouched; twice is once")
+    known = CA.adapt_request(body, thoughts={CA.thought_mark(mine)})
+    check(thoughts_in(known) == [mine, STUCK] and others(known) == others(body),
+          "knowing the thoughts its server wrote, every other one is left out too")
+    check(thoughts_in(CA.adapt_request(body, thoughts=set())) == [STUCK], "a new server: none of the old ones")
+    plain = {"model": "qwen4", "messages": [{"role": "user", "content": "hi"},
+                                            {"role": "assistant", "content": [{"type": "text", "text": "hey"}]},
+                                            {"role": "user", "content": "more"}]}
+    check(CA.adapt_request(plain, thoughts=set()) == CA.adapt_request(plain) == {**plain, "messages": plain["messages"]},
+          "a chat without thinking goes on unchanged")
+    heard = []
+    a = CA.AnswerWatch(heard.append)
+    pieces = ["First the readme.\n", "  Then ünïcödé ✓ 日本語", "", " and spaces at the end  \n"]
+    events = [{"type": "message_start", "message": {"id": "msg_t"}},
+              {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+              *[{"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": p}} for p in pieces],
+              {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "x"}},
+              {"type": "content_block_stop", "index": 0},
+              {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+              {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Reading it."}},
+              {"type": "content_block_stop", "index": 1},
+              {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}]
+    for e in events:
+        a.event(e)
+    check(heard == ["".join(pieces)] and a.text == "Reading it.", f"a finished thought is heard once, whole: {heard}")
+    heard.clear()
+    cut = CA.AnswerWatch(heard.append)
+    cut.event(events[1])
+    for _ in range(40):
+        if cut.event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "→ .." * 10}}):
+            cut.cut = True   # what end_thought marks
+    cut.event({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": CA.THINK_STOP_LINE}})
+    cut.event(events[-5])
+    check(heard == [] and cut.think.fired, "a thought that was cut is never one to keep")
+
+
+def test_relay_keeps_its_servers_thoughts_and_leaves_out_the_rest():
+    """Through the relay to the fake server: what reaches the model, step by step, across a new machine."""
+    rp = CA.Runpod("fake-runpod-key")
+    srv = CA.Server(rp, "qwen4", CA.SERVER_MODELS["qwen4"], 1.5)
+    srv.start()
+    relay = CA.Relay(srv.url, server=srv)
+
+    def thought_of(text):   # the thinking of an answer as Claude Code puts it together
+        if text.lstrip().startswith("{"):
+            return "".join(b.get("thinking", "") for b in json.loads(text)["content"] if b.get("type") == "thinking")
+        datas = [json.loads(d) for d in re.findall(r"^data: (.+)$", text, re.M)]
+        return "".join(d["delta"].get("thinking", "") for d in datas if d["type"] == "content_block_delta")
+    try:
+        old = varied(800, 30)
+        before = [{"role": "user", "content": "an older task"},
+                  {"role": "assistant", "content": [{"type": "thinking", "thinking": old}, {"type": "text", "text": "done"}]}]
+        FAKE.think_text = varied(2500, 40)
+        _, _, text = relay_call(relay, [*before, {"role": "user", "content": "fix the build"}], stream=True, key=srv.key)
+        first = thought_of(text)
+        check(first == FAKE.think_text and FAKE.messages[-1]["thoughts"] == [] and FAKE.messages[-1]["pod"] == "pod1",
+              f"a thought from before this server is left out from the first call: {FAKE.messages[-1]['thoughts']}")
+        chat = [*before, {"role": "user", "content": "fix the build"},
+                {"role": "assistant", "content": [{"type": "thinking", "thinking": first}, {"type": "text", "text": "pong"}]},
+                {"role": "user", "content": "now the tests"}]
+        FAKE.think_text, FAKE.think_loop = "", 1
+        _, _, text = relay_call(relay, chat, stream=True, key=srv.key)
+        stuck = thought_of(text)
+        check(FAKE.messages[-1]["thoughts"] == [first] and stuck.endswith(CA.THINK_STOP_LINE),
+              "the thought this server wrote goes back to it, exactly as it wrote it")
+        chat += [{"role": "assistant", "content": [{"type": "thinking", "thinking": stuck}, {"type": "text", "text": "pong"}]},
+                 {"role": "user", "content": "and the docs"}]
+        FAKE.think_text = varied(1200, 50)
+        _, kind, text = relay_call(relay, chat, key=srv.key)   # Claude Code's re-send in one piece
+        whole = thought_of(text)
+        check("application/json" in kind and FAKE.messages[-1]["thoughts"] == [first] and whole == FAKE.think_text,
+              f"the stuck one is left out the very next call: {[t[:15] for t in FAKE.messages[-1]['thoughts']]}")
+        chat += [{"role": "assistant", "content": [{"type": "thinking", "thinking": whole}, {"type": "text", "text": "pong"}]},
+                 {"role": "user", "content": "go on"}]
+        relay_call(relay, chat, stream=True, key=srv.key)
+        check(FAKE.messages[-1]["thoughts"] == [first, whole], "an answer handed over whole is kept the same way")
+        srv._delete_current()   # the idle switch-off: the next call wakes a new machine
+        FAKE.think_text = ""
+        relay_call(relay, chat, stream=True, key=srv.key)
+        check(FAKE.messages[-1]["pod"] == "pod2" and FAKE.messages[-1]["thoughts"] == [],
+              f"a new machine re-reads the chat without the old thoughts: {FAKE.messages[-1]['pod']} "
+              f"{len(FAKE.messages[-1]['thoughts'])}")
+        check(all(m["results"] == 0 and m["last"] for m in FAKE.messages) and "pong" in FAKE.messages[-1]["convo"],
+              "and the words of every answer still reach it")
+    finally:
+        FAKE.think_text, FAKE.think_loop = "", 0
+        relay.close()
+        srv.stop()
+    check(FAKE.pods == {}, "nothing left running")
+
+
+def test_real_claude_code_gets_back_the_thought_the_relay_kept():
+    """The real Claude Code puts each thought back into the chat exactly as it streamed in, so the one
+    the server wrote matches its fingerprint and goes back to the model; the one that was cut does not."""
+    repo = git_repo("thought-repo", {"README.md": "hi\n"})
+    relay = CA.Relay(f"http://127.0.0.1:{PORT_}/proxy/pod1-8080")
+    env = CA.lane_env(relay.url, "k", "qwen4", 131072, "server")
+    argv = [CA.resolve_claude()] + CA.lane_args("qwen4", "Qwen 4", "a test server", "drive", named=False)
+
+    def run(text):   # on stdin: on Windows, < and > in an argument reach cmd as redirections
+        return subprocess.run(argv + ["-p"], input=text, env=env, cwd=repo, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=150)
+    try:
+        FAKE.think_text = "First I look at the readme.\n\n  Then I say hi: ünïcödé ✓ 日本語 → done.  \n" + varied(700, 60)
+        FAKE.script = [("Bash", {"command": "echo hi", "description": "say hi"})]
+        r = run("say hi")
+        main = [m for m in FAKE.messages if m.get("tools")]
+        check(r.returncode == 0 and len(main) == 2 and main[1]["results"] == 1,
+              f"a tool step, then the last answer: rc {r.returncode} {len(main)} {(r.stdout + r.stderr)[-400:]}")
+        check(main[1]["thoughts"] == [FAKE.think_text],
+              f"the step's thought comes back to the model exactly: {[t[:40] for t in main[1]['thoughts']]}")
+        FAKE.messages.clear()
+        FAKE.think_text, FAKE.think_loop = "", 1
+        FAKE.script = [("Bash", {"command": "echo again", "description": "say it again"})]
+        r = run("say it again")
+        main = [m for m in FAKE.messages if m.get("tools")]
+        check(r.returncode == 0 and len(main) == 2 and main[1]["results"] == 1 and main[1]["thoughts"] == []
+              and len(FAKE.controls) == 1, f"a cut thought never goes back: rc {r.returncode} "
+                                           f"{[len(t) for t in (main[1]['thoughts'] if len(main) > 1 else [])]}")
+    finally:
+        FAKE.think_text, FAKE.think_loop = "", 0
+        relay.close()
+
+
 if __name__ == "__main__":
     only = sys.argv[1:]
     for fn in (test_bare_command_and_shortcuts_open_a_session, test_bot_token_file_gets_plain_line_endings,
@@ -3364,7 +3524,10 @@ if __name__ == "__main__":
                test_a_stuck_thought_is_spotted_the_way_the_backtest_found,
                test_relay_ends_a_stuck_thought_and_the_answer_still_arrives,
                test_phone_hears_when_a_task_stops_and_how_it_goes,
-               test_real_claude_code_tells_the_phone_how_its_turn_ended):
+               test_real_claude_code_tells_the_phone_how_its_turn_ended,
+               test_what_the_model_re_reads_of_its_thinking,
+               test_relay_keeps_its_servers_thoughts_and_leaves_out_the_rest,
+               test_real_claude_code_gets_back_the_thought_the_relay_kept):
         if not only or any(o in fn.__name__ for o in only):
             case(fn)
     SERVER.shutdown()

@@ -38,7 +38,9 @@ internet never ends the server's lease (19 Dec). An answer Claude Code asks for 
 re-send after a cut) is streamed from the server and handed over whole, since Runpod's proxy cuts
 any answer that sends nothing for 2 minutes (19 Dec). A thought that starts repeating itself is
 ended within seconds and the model goes on to act, and the owner's phone hears when a task the owner sent from it
-stops without a reply, plus a progress line every 30 minutes while it runs (plan step 3p).
+stops without a reply, plus a progress line every 30 minutes while it runs (plan step 3p). What
+the model re-reads of its own thinking leaves out the thoughts that were ended early and those from
+before its server started (plan step 3q).
 Standard library only. Tests: bin/test-claude-alt.py (fake Runpod, fake model, no money).
 """
 import argparse
@@ -1489,12 +1491,15 @@ class ThinkWatch:
 class AnswerWatch:
     """One answer as it passes through the relay (plan 3p): its id, its thinking (watched for a
     loop), the tools it calls, its words and how it ended. event() is True the moment the thinking
-    is found stuck."""
+    is found stuck. on_thought(text) hears each thinking block that ends without having been cut,
+    exactly as Claude Code puts it back into the chat (plan 3q)."""
 
-    def __init__(self):
+    def __init__(self, on_thought=None):
         self.id = self.stop = self.error = None
         self.tools, self.text, self.cut = [], "", False
         self.think = ThinkWatch()
+        self.on_thought = on_thought
+        self.thought = None   # the thinking block coming in now, None outside one
 
     def event(self, ev):
         kind = ev.get("type") if isinstance(ev, dict) else None
@@ -1502,14 +1507,21 @@ class AnswerWatch:
             self.id = (ev.get("message") or {}).get("id")
         elif kind == "content_block_start":
             block = ev.get("content_block") or {}
+            self.thought = (block.get("thinking") or "") if block.get("type") == "thinking" else None
             if block.get("type") == "tool_use":
                 self.tools.append(str(block.get("name") or ""))
         elif kind == "content_block_delta":
             delta = ev.get("delta") or {}
             if delta.get("type") == "thinking_delta":
+                if self.thought is not None:
+                    self.thought += delta.get("thinking") or ""
                 return self.think.feed(delta.get("thinking") or "")
             if delta.get("type") == "text_delta" and len(self.text) <= FINAL_KEEP:
                 self.text += delta.get("text") or ""
+        elif kind == "content_block_stop":
+            if self.thought is not None and self.on_thought and not (self.cut or self.think.fired):
+                self.on_thought(self.thought)
+            self.thought = None
         elif kind == "message_delta":
             self.stop = (ev.get("delta") or {}).get("stop_reason") or self.stop
         elif kind == "error":
@@ -1527,7 +1539,39 @@ class AnswerWatch:
             return False
 
 
-def adapt_request(body, dropped=frozenset(), images=True):
+def thought_mark(text):
+    """A thought's fingerprint: the relay keeps these, never the thoughts (plan 3q)."""
+    return hashlib.sha1(text.encode("utf-8", "replace")).hexdigest()
+
+
+def clean_thinking(msgs, thoughts=None):
+    """What the model re-reads of its own thinking (plan 3q, 20 Dec). Qwen 4 re-reads every thought
+    it ever wrote (its preserve_thinking is on by default), so a stuck pattern in one it re-reads
+    makes the next one stick sooner: on 20 Dec the thoughts the relay cut stayed in, 14 of 15
+    thoughts stuck, and the cut point fell from about 1,100 to 450 characters; on 19 Dec the pattern
+    grew thought by thought in uncut ones for 25 minutes before the first stuck one, and those were
+    all still there when the first thought of 20 Dec stuck.
+    Left out: a thought ended early (it holds THINK_STOP_LINE: the relay cut it, or it ran into the
+    server's budget), and, with thoughts, every thought whose fingerprint is not in it. The relay keeps
+    the fingerprints of the thoughts its current server wrote, so the rest are from before that
+    server started, when it re-reads the whole chat anyway: leaving them out costs no time. A message
+    that would be left empty stays whole."""
+    stop = THINK_STOP_LINE.strip()
+    out = []
+    for m in msgs:
+        content = m.get("content") if isinstance(m, dict) and m.get("role") == "assistant" else None
+        if isinstance(content, list):
+            rest = [b for b in content
+                    if not (isinstance(b, dict) and b.get("type") == "thinking" and (
+                        stop in (b.get("thinking") or "")
+                        or (thoughts is not None and thought_mark(b.get("thinking") or "") not in thoughts)))]
+            if rest and len(rest) < len(content):
+                m = {**m, "content": rest}
+        out.append(m)
+    return out
+
+
+def adapt_request(body, dropped=frozenset(), images=True, thoughts=None):
     """What the relay changes in a /v1/messages body so an open model server takes it:
     - tool search answered here, as Anthropic's server would: a tool marked defer_loading goes up
       only once a tool_reference names it, without the flag (so the placeholder never does), and
@@ -1538,11 +1582,13 @@ def adapt_request(body, dropped=frozenset(), images=True):
     - each PDF sent as its text, and pictures as a note when the server cannot see (images False);
     - mid-conversation system messages folded (fold_system_messages);
     - from the 5th identical tool call with the same answer in a row, a note in that answer
-      (note_repeats, plan 3k)."""
+      (note_repeats, plan 3k);
+    - thoughts ended early left out, and so is every thought its current server did not write, when
+      thoughts holds the fingerprints of those it did (clean_thinking, plan 3q)."""
     body = dict(body)
     body.pop("context_management", None)
     if isinstance(body.get("messages"), list):
-        body["messages"] = note_repeats(body["messages"])
+        body["messages"] = note_repeats(clean_thinking(body["messages"], thoughts))
     msgs = body.get("messages")
     refs, defs = _tool_refs(msgs), {}
     if isinstance(body.get("tools"), list):
@@ -1611,7 +1657,8 @@ class Relay:
     asks for its answer in one piece is streamed from the server and handed over whole
     (one_piece_answer), so a cut while it comes in is sent again too. A thought stuck repeating
     itself is ended by the server at the relay's word (end_thought), and a task the owner sent from the owner's
-    phone is reported to it when it stops and every PROGRESS_SEC while it runs (plan 3p)."""
+    phone is reported to it when it stops and every PROGRESS_SEC while it runs (plan 3p). The model
+    re-reads only the thoughts its current server wrote, none that were ended early (plan 3q)."""
 
     def __init__(self, upstream, images=True, server=None):
         self.upstream = upstream.rstrip("/")
@@ -1622,6 +1669,7 @@ class Relay:
         self.task = None          # the task the owner's newest phone message started (task_call), plan 3p
         self.calls = 0            # main-conversation model calls on their way
         self.call_at = 0.0        # when the newest of them began
+        self.marks = (None, set())   # (server, fingerprints of the thoughts it wrote): thought_marks, plan 3q
         self.tlock = threading.Lock()
         self._quit = threading.Event()
         relay = self
@@ -1763,6 +1811,16 @@ class Relay:
         if text:
             log("phone_line", kind=kind, sent=telegram_send(chat, text))
 
+    def thought_marks(self):
+        """The fingerprints of the thoughts the current server wrote (plan 3q). A new machine (a
+        start, or a wake after the idle switch-off) begins with none, so the thoughts from before it
+        are left out of what the model re-reads; it re-reads the whole chat then anyway."""
+        key = self.server.pod_id if self.server else None
+        with self.tlock:
+            if self.marks[0] != key:
+                self.marks = (key, set())
+            return self.marks[1]
+
     def end_thought(self, scheme, netloc, prefix, headers, answer):
         """Ask llama.cpp to end a thought stuck repeating itself: it writes THINK_STOP_LINE and the end
         of the thought, and the model goes on to its answer in the same stream. The call needs the
@@ -1836,13 +1894,15 @@ class Relay:
         one_piece = model_call and not body.get("stream")   # Claude Code's re-send without streaming, or a side call
         resends = tries = 0
         while True:
-            watch = h.answer = AnswerWatch() if model_call else None   # each try is a new answer (plan 3p)
+            marks = self.thought_marks() if isinstance(body, dict) else None   # plan 3q
+            keep = (lambda text, marks=marks: marks.add(thought_mark(text))) if marks is not None else None
+            watch = h.answer = AnswerWatch(keep) if model_call else None   # each try is a new answer (plan 3p)
 
             def seen(event, watch=watch):
                 if watch is not None and watch.event(event):
                     self.end_thought(scheme, netloc, prefix, headers, watch)
             if isinstance(body, dict):
-                req = adapt_request(body, self.dropped, self.images)
+                req = adapt_request(body, self.dropped, self.images, marks)
                 if one_piece:
                     req["stream"] = True   # the server streams it; Claude Code still gets it whole
                 if model_call:   # a running thought can be ended only when its call arms that (plan 3p)
