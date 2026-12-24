@@ -152,8 +152,11 @@ This sits above every "autonomy" line in this file. Autonomy is for work, not fo
   in as many steps and PRs as it needs, then report.
 - **No over-engineering.** What runs today works; preserve it. Smallest change, proven pipelines
   before new ones, nothing rewritten for taste. Every change is tested against the real thing.
-- **Do the work yourself.** No agent swarms or parallel workers "to go faster": they burn whole
-  usage windows. One subagent only when it is a no-brainer (see Delegation).
+- **Do the work yourself.** One model, one memory. No agent swarms or parallel workers "to go
+  faster": they burn whole usage windows. A helper only in the three cases under Delegation.
+- **Examples first, for a new kind of work.** When the owner shows examples of what works, study
+  those before building, then save what works as a skill of that project. A lesson from one
+  product carries to another only with evidence from the second one.
 - **Their usage is finite.** Spend tokens on the task, not on ceremony.
 - **Plain words.** Short sentences, ordinary words, consequence before mechanism, and end with
   numbered questions they can answer "1 yes, 2 no" (the Direct output style).
@@ -202,7 +205,8 @@ on an already-merged PR branch. The hook prevents pushes to main; starting fresh
 
 ### End-of-task wrap (always)
 - End on a fresh, PR-ready branch. Open the PR and share the link.
-- After a merge, confirm it actually landed on main before reporting success.
+- After a merge, confirm it actually landed on main, and that production is serving that
+  commit, before reporting success.
 - Say which button, if any, is theirs. Everything else is already done.
 
 ## Autonomous execution contract
@@ -268,11 +272,20 @@ read those, so it stops for a person; the phone app cannot answer that prompt, a
 one is refused when its timer runs out.
 
 ## Delegation to subagents
-Default: do the work in this session. Use a subagent only when a side task would flood context
-with output you will not reference again, and state the exact return shape you need. Never
-spawn parallel workers or swarms for speed. For a routine correctness check, run the built-in
-`/code-review`. Use `design-reviewer` for UI changes and `launch-auditor` only before a public
-launch.
+Default: do the work in this session. A helper is right in three cases, and those need no
+further approval:
+- **A big read that would flood this context** with output you will not reference again. State
+  the exact return shape you need, and have it cite where each finding came from.
+- **Fresh eyes on a plan or on finished work.** Before building something costly to get wrong
+  (money, sign-in, saved user data, a model or host change, a store release), run
+  `plan-reviewer` on the written plan. For a routine correctness check on finished work, run the
+  built-in `/code-review`. Use `design-reviewer` for UI changes and `launch-auditor` only before
+  a public launch.
+- **Page reads and lookups that do not depend on each other.** A few at once is fine.
+
+Never for speed, never a swarm, and never a workflow or an agent team unless the owner asks for
+one in their own words. Heavy helpers run one at a time. The settings hold a limit on helpers
+running at once, as a backstop and not a target.
 
 ## Context hygiene
 - `/clear` between unrelated tasks; keep tool output small and read files once. If corrected
@@ -346,6 +359,12 @@ touched. Read it explicitly before planning in its area.
   monthly; `bin/vercel-bill.mjs` shows the bill.
 - `rules/web-design-lessons.md`: the whole hero on the first screen, phone frames, what reads as
   AI, design reviews, product photos, tier pricing, emails, canvas mockups.
+- Mined from about 1,500 pull requests of real products in December 2026. `rules/building.md`
+  first, before planning any feature: the mistakes that repeated most (a twin path left unfixed,
+  a field wired at one end, a failure that reads as "nothing to do", copy and numbers that
+  promise what is not real). Then the one for the area: `rules/ai-calls.md`, `rules/data.md`,
+  `rules/tests-and-numbers.md`, `rules/auth-and-security.md`, `rules/mobile-apps.md`,
+  `rules/translations.md`, `rules/search-pages.md` and `rules/store.md`.
 - `TOOLS.md`: per-tool detail, the guard inventory, the incident record, auto mode, Search
   Console, machine hygiene.
 

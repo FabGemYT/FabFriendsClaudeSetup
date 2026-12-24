@@ -32,7 +32,10 @@ list. The review MEASURES before it suggests, and it never edits the harness on 
    contradictory instruction files, `/skill-doctor` for skills that cost context and are
    never used, and `/health` for the guard suites. Headless (`claude -p`) runs of the
    first two need `MSYS_NO_PATHCONV=1` under Git Bash, which in turn breaks the Python
-   hooks for that run; read their reports, ignore their hook complaints.
+   hooks for that run. The command guards then fail closed, so every shell command in
+   that run is blocked and the prompt audit works without git history or its shell
+   checks (seen 2026-12-24; it took 14 minutes and still found 29 issues by reading
+   files). Read its report with that gap in mind.
 
 4. **Verify before claiming.** For every candidate change that depends on a Claude Code
    feature, confirm the key or flag exists in the installed binary (Law 5) and read the

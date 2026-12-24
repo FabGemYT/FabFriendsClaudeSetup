@@ -28,9 +28,12 @@ ok()   { OK=$((OK+1));     echo "OK   $1"; }
 warn() { WARN=$((WARN+1)); echo "WARN $1"; }
 fail() { FAIL=$((FAIL+1)); echo "FAIL $1"; }
 
-# The daily-driver model this system is tuned for. Update when the standard
-# changes (see TOOLS.md "Model split" for why this exact value).
-EXPECTED_MODEL='claude-opus-5-5[1m]'
+# The daily-driver model. Since 2026-12-24 it is the `opus` alias on purpose: the
+# decision is "always the latest Opus", so a new release arrives without an edit
+# here (TOOLS.md "Model split"). An alias moves by itself, and both times it
+# moved (Opus 5.5 in September, Opus 5.6 in December) the thing that dropped
+# without a word was the effort level. Check 11b covers that.
+EXPECTED_MODEL='opus'
 
 # --- 1. python (the guards' interpreter) -------------------------------------
 # No python = every guard fails CLOSED = every Bash command blocked.
@@ -60,10 +63,12 @@ MODEL_LINE=$(echo "$MODEL" | sed -n 1p)
 FALLBACK_LINE=$(echo "$MODEL" | sed -n 2p)
 case "$MODEL_LINE" in
   PARSE-ERROR:*) fail "settings.json does not parse: ${MODEL_LINE#PARSE-ERROR:}" ;;
-  "$EXPECTED_MODEL") ok "model: $MODEL_LINE (the intended daily driver)" ;;
+  "$EXPECTED_MODEL") ok "model: $MODEL_LINE (the alias: always the latest Opus, by decision)" ;;
   "<missing>") ok "model: none pinned, so sessions use the plan's default model (friends' setup)" ;;
+  claude-opus-*)
+    warn "model: $MODEL_LINE pins one Opus version. The decision is the '$EXPECTED_MODEL' alias, so a new Opus arrives without an edit here" ;;
   opus*|sonnet*|haiku*|fable|default|opusplan)
-    warn "model: '$MODEL_LINE' is a bare ALIAS -- aliases have resolved to older models before (opus[1m] -> Opus 4.8). Use the explicit id $EXPECTED_MODEL" ;;
+    warn "model: '$MODEL_LINE' is not the intended default. Expected the '$EXPECTED_MODEL' alias" ;;
   claude-fable-5*)
     warn "model: $MODEL_LINE -- Fable as the saved default burns Max usage far faster than Opus. Fine for one session, wrong as the default. Expected: $EXPECTED_MODEL" ;;
   *)
@@ -411,9 +416,16 @@ if [ ! -f "$MAP" ]; then
   warn "secrets map: rules/secrets-map.md missing -- sessions have no index and will re-ask for known credentials"
 else
   DRIFT=0
-  # Every file the map claims lives in ~/.claude/secrets/ must actually be there.
+  # Every credential file the map names must actually exist. Most sit directly in
+  # ~/.claude/secrets/, some in a dated subfolder of it, and a few the map only
+  # mentions live elsewhere under ~/.claude (a channel's access file). Until
+  # 2026-12-24 this looked in the top of secrets/ only, so two files that were
+  # exactly where the map says showed as FAIL on every run.
   for want in $(grep -oE '`[A-Za-z0-9_.-]+\.(p8|json|txt)`' "$MAP" | tr -d '`' | sort -u); do
-    [ -f "$CC/secrets/$want" ] || { DRIFT=$((DRIFT+1)); fail "secrets map: claims ~/.claude/secrets/$want but it is not there"; }
+    [ -f "$CC/secrets/$want" ] && continue
+    [ -n "$(find "$CC/secrets" -name "$want" -type f 2>/dev/null | head -1)" ] && continue
+    [ -n "$(find "$CC" -maxdepth 3 -name "$want" -type f -not -path '*/projects/*' -not -path '*/plugins/*' -not -path '*/skills/*' 2>/dev/null | head -1)" ] && continue
+    DRIFT=$((DRIFT+1)); fail "secrets map: names $want but no such file exists under ~/.claude/secrets or elsewhere in ~/.claude"
   done
   # Every account-level name the map lists must be loadable from .env.local.
   for want in APPLE_KEY_ID APPLE_ISSUER_ID APPLE_TEAM_ID APPLE_P8_PATH GOOGLE_SERVICE_ACCOUNT_PATH; do
@@ -454,13 +466,49 @@ case "$EL" in
   ERR) ;;
   *) fail "effort: effortLevel '$EL' is outside the schema enum (low|medium|high|xhigh) and is SILENTLY DISCARDED -- the setting does nothing" ;;
 esac
-case "$EMODEL" in
-  claude-opus-5-5*|claude-sonnet-5-5*|claude-haiku-5-5*)
-    case "$EPM" in
-      low|medium|high|xhigh) ok "effort: modelSettings.$EMODEL.effortLevel '$EPM' is what $EMODEL actually starts at" ;;
-      *) warn "effort: $EMODEL IGNORES the top-level effortLevel and has no modelSettings entry, so every session starts at its own default (medium). Add modelSettings.$EMODEL.effortLevel or run /effort <level> and press Enter once" ;;
-    esac ;;
-esac
+# Which models must have their own saved level: the one settings.json names, when
+# it is an exact id, plus every Opus model that the last week of sessions really
+# ran on. The second half is what catches an alias that moved. On 2026-12-24 the
+# `opus` alias had moved to Opus 5.6 and every session started at medium (measured
+# against a stand-in server), while this check looked only at the 5.5 entry.
+PERMODEL=$(py -3 -c "
+import glob,json,os,re,time
+try: s=json.load(open(r'$CCPY/settings.json',encoding='utf-8'))
+except Exception: raise SystemExit
+ms=s.get('modelSettings') or {}
+def own_level(mid):
+    m=re.fullmatch(r'claude-(opus|sonnet|haiku|fable)-(\d+)-(\d+)',mid)
+    if not m: return False
+    return (int(m.group(2)),int(m.group(3)))>=((5,2) if m.group(1)=='fable' else (5,5))
+need={}
+named=re.sub(r'\[1m\]\Z','',s.get('model',''))
+if own_level(named): need[named]='settings.json names it'
+cut=time.time()-7*86400
+for f in glob.glob(r'$CCPY/projects/*/*.jsonl'):
+    try:
+        if os.path.getmtime(f)<cut: continue
+        with open(f,'rb') as fh:
+            fh.seek(max(0,os.path.getsize(f)-400000))
+            tail=fh.read().decode('utf-8','replace')
+    except OSError: continue
+    for mid in set(re.findall(r'\"model\":\"(claude-opus-\d+-\d+)\"',tail)):
+        if own_level(mid): need.setdefault(mid,'sessions ran on it in the last 7 days')
+for mid,why in sorted(need.items()):
+    print('%s|%s|%s' % (mid,(ms.get(mid) or {}).get('effortLevel','<unset>'),why))
+" 2>/dev/null | tr -d '\r')
+if [ -z "$PERMODEL" ]; then
+  ok "effort: no model that needs its own saved level is in use"
+else
+  while IFS='|' read -r PM PLVL PWHY; do
+    [ -z "$PM" ] && continue
+    case "$PLVL" in
+      low|medium|high|xhigh) ok "effort: $PM starts at '$PLVL' ($PWHY)" ;;
+      *) warn "effort: $PM has no saved level, so its sessions start at that model's own default (medium) whatever effortLevel says ($PWHY). Add modelSettings.$PM.effortLevel, or run /effort <level> and press Enter once" ;;
+    esac
+  done <<EOF_PERMODEL
+$PERMODEL
+EOF_PERMODEL
+fi
 if [ -n "$EENV" ]; then
   if [ "$EENV" = "xhigh" ]; then
     warn "effort: CLAUDE_CODE_EFFORT_LEVEL=xhigh pins every session; harmless but redundant with effortLevel"

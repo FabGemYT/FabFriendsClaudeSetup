@@ -15,7 +15,11 @@ not.
 
 Then surface this plan inline and wait for approval:
 1. Understanding: what the task means in this codebase.
-2. Files affected.
+2. Files affected, and what else does the same job. Name every twin of the thing being changed
+   (another route, a cron, a webhook branch, a script, a copy of the function, the same rule on
+   another screen), and every reader and writer of each field the change adds or moves, and say
+   how each one is covered. This was the most repeated miss in the whole PR history: one
+   surface changed and its twin forgotten, or a field wired at one end (`rules/building.md`).
 3. Risks or better approaches. For costly, hard-to-reverse decisions (architecture, auth, data
    model, key libraries, core UX): options + tradeoffs + a recommendation, not just one path.
 4. Plan, step by step.
@@ -23,6 +27,15 @@ Then surface this plan inline and wait for approval:
    unreliable, so pick deliberately). Built-in tools don't need enumerating.
 6. New third-party skill/plugin/MCP needed? If yes, ask and wait.
 7. Doc updates, if the change affects architecture, rules, important logic, or major UX.
+
+**Fresh eyes, for a plan that is costly to get wrong.** When the plan changes money, sign-in,
+saved user data, an AI model or host, or a store release, write it to a file and run the
+`plan-reviewer` agent on it before showing it. It has not seen the conversation; it reads the
+plan against the code and returns what the plan misses. Fold its findings into the plan, and
+say which ones you set aside and why. Measured on two past plans in December 2026: it named
+every file one plan left on the old pattern, and it pointed at the code path the other one
+missed. Each run took about 140,000 tokens and four minutes on a large repo, so skip it for
+small or routine changes. How often it raises a false alarm on a sound plan is not measured.
 
 End with: "Plan ready. Say go or fire to execute. Push back to revise."
 

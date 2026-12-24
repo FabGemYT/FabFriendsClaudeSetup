@@ -1,6 +1,6 @@
 ---
 name: health
-description: Runs the ~4-minute system health check that catches silent failures in the ~/.claude setup - wrong or alias model ids, dead or missing guard hooks, a 200k window masquerading as 1M, missing python or poppler, a dirty backup repo, broken gh auth. Use when the user runs /health, asks "is everything working", "is my system healthy", "what's secretly broken", or after any session that behaved strangely. Report-only; changes nothing.
+description: Runs the ~4-minute system health check that catches silent failures in the ~/.claude setup - a wrong default model, an effort level that dropped by itself, dead or missing guard hooks, a 200k window masquerading as 1M, missing python or poppler, a dirty backup repo, broken gh auth. Use when the user runs /health, asks "is everything working", "is my system healthy", "what's secretly broken", or after any session that behaved strangely. Report-only; changes nothing.
 ---
 
 # health
@@ -30,12 +30,20 @@ the blast radius named), then:
 
 ## What the checks mean (context for interpreting, not for reciting)
 
-- **model**: the saved default in settings.json. The expected daily driver is
-  `claude-opus-5-5[1m]`. Bare aliases (`opus`, `sonnet`) have resolved to OLDER
-  models on this machine before (opus[1m] -> Opus 4.8); Fable as the saved
-  default burns Max usage roughly 5x faster than Opus. NOTE: the running
-  session's model can differ from the file (the statusline is the truth for
-  the current session; the file is the truth for tomorrow's sessions).
+- **model**: the saved default in settings.json. Since 2026-12-24 the expected
+  value is the `opus` alias, on purpose: always the latest Opus, so a new
+  release arrives without an edit. An exact Opus id is a WARN (it would hold a
+  new release back); Fable as the saved default burns Max usage roughly 5x
+  faster than Opus. NOTE: the running session's model can differ from the file
+  (the statusline is the truth for the current session; the file is the truth
+  for tomorrow's sessions).
+- **effort**: an alias moves by itself, and both times it moved (Opus 5.5 in
+  September 2026, Opus 5.6 in December) every session started at medium with
+  no warning, because a saved level belongs to one model. The check reads the
+  last week of sessions, and every Opus model they ran on must have its own
+  saved level. A WARN here means "run `/effort xhigh`, press Enter once", or
+  add the model under `modelSettings`. `max` is never saved; it is typed per
+  session (`/effort max`).
 - **session window**: the harness exports `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
   while a 1M window is live. Absent + no "(1M context)" in the statusline
   means this session is running a 200k window.

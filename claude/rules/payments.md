@@ -204,3 +204,105 @@ card step wants a name and an email too; the international subscription test car
 `5104 0155 5555 5558`, any future expiry, any CVV; the mock bank page has a **Success** button,
 and the subscription reads `active` with `payment_method: "card"` a few seconds later. Cancel
 every test subscription when done.
+
+## Added from the PR history (mined December 2026)
+
+PR numbers are a live web game's. Purchases through the app stores are in `rules/mobile-apps.md`.
+
+**Store each charge's currency and smallest-unit amount, and never divide by 100 blindly.** The
+webhook divided every amount by 100 and was about to describe a 1,599 yen renewal as 15.99. Yen,
+won, dong and the Chilean peso have no subunit. Razorpay reports its fees in INR paise even on a
+USD charge, which read naively turns a $9.99 sale into a $32 loss. The currency and amount
+columns were empty on all 211 checkout rows (#235, #261, #265). Keep a fixed price book with an
+exponent per currency, record the quoted currency and amount on every checkout, compute fees in
+the settlement currency, and price on what is netted after fees and local tax.
+
+**Build each webhook handler from real captured payloads.** Razorpay sends its unique event id
+in the `x-razorpay-event-id` header, not in the body, so a dedup keyed on a body field never
+fired. A cancellation of a spare subscription would have set a paying customer to the free
+plan. RevenueCat reports churn as EXPIRATION, so app-store churners were invisible to win-back,
+and a restore arrives as TRANSFER with no user or product id. A tier chain with no final `else`
+would have sold a month for a $1 test order (#86, #146, #200, #233, #245). Compare the
+cancelled id with the tracked id, keep one shared list of what each event means, and refuse any
+tier that is not on the list.
+
+**Read a provider's acceptable-use policy and merchant requirements before depending on it.** A
+comparison of merchant-of-record options weighed price and conversion and never asked whether
+they would take the product; the one it recommended lists online games as prohibited. Razorpay
+paused international payments while the About and Contact pages lacked the registered name,
+address and phone it requires (#220, #222). Check the prohibited-business list and the payout
+terms first, and publish the registered business details before taking international cards.
+
+**Every webhook and every cron can arrive twice.** Razorpay fires `payment.failed` on every
+retry. Vercel ran one scheduled job twice and 230 players got two emails. Every web purchase
+got two receipts, 36 of 36, because two different events each sent one (#304, #573, #580).
+Before an email, a push or a grant, insert a claim keyed on the payment id, the billing cycle
+or the UTC day under a unique index. Skip on a unique violation, and send on any other error.
+
+**A new kind of purchase means rechecking every webhook branch.** Letting subscribers buy a
+lifetime plan made the old plan's cancellation mark a lifetime owner as ending, and a failed
+lifetime purchase sent a "renewal refused" email. A $2.99 pack would have reached a handler
+that grants a monthly plan to unknown orders (#389, #391, #504, #542). List every branch that
+reads payment events, add the new type to each, and replay all stored events through the new
+code before shipping.
+
+**A renewal failure email goes out inside the gateway's retry window.** The first two failed
+renewals got no email, because the email waited until the customer had lost access, which
+happened only after Razorpay stopped retrying. Its link pointed at the pricing page, which
+would have created a second subscription (#304). Send renewal failures from the webhook at
+once, and link to a card change on the same subscription.
+
+**Test the provider from inside the customer's country.** Nobody in one country could pay for
+45 days, and it looked like a card problem because every check ran from India. The provider's
+API returned an empty 406 to every request from that country (#366). Probe from each paying
+country before blaming cards, and send blocked countries to the app stores.
+
+**Send an option in the exact form the API honours, and prove it in test mode.** `fail_existing`
+was sent as the number 0, which Razorpay ignores; only the string "0" returns the existing
+customer. Every returning buyer's checkout went out with no customer attached until it was
+found (#469). For each option that matters, run the call in test mode and assert on the
+response.
+
+**Push one real payment through a new rail before launch, and alert on every order created.**
+A checkout with three payment rails launched without one real paid test. No card or crypto
+callback ever arrived, 11 orders sat pending and sales went to about zero for two weeks. The
+owner's alert fired only on settlement, so nothing reached the owner (an online store #12, #22, #23). Run
+one real low-value payment through each rail and watch it settle, and send an owner alert when
+an order is created, not only when it is paid.
+
+**Each step after payment runs from its own done-stamp.** A settle function flipped the order
+to paid first, then ran delivery, commission and email with their failures swallowed. If a
+step failed, the customer had paid and got nothing, and no retry could reach that step again
+(an online store #34, #45, #77). Let the flip govern state only, run each step when its own stamp is
+missing, send before stamping, and let the webhook, a button and a daily repair call the same
+function.
+
+**Integrate a payment vendor from its own reference plugin.** Every card checkout returned
+"Bad Request" because the vendor's token was already URL-encoded and was encoded a second time
+(an online store #5, #12). Read the vendor's official plugin first, copy its request shapes, and
+prove each one with a live request.
+
+**The price on the page equals the price on the card.** A merchant of record created products
+tax-exclusive by default, so a $99 item cost $116.82 in India. A live conversion printed ₹33,400
+where the provider charged ₹33,399.30, a rounding option turned $349 into $399.90, and a receipt
+said "$4,000 USD" for a charge of ₹380,000 (a digital store #9, #10, #12, #13, #14). Open the
+provider's real checkout from several countries before launch and compare its total with the
+page, fix prices per currency at the provider and read them back, and print the amount and the
+currency from the provider's own record.
+
+**A webhook event is marked done after its handler finishes.** The event row was written before
+the handler ran, so an attempt that timed out left a row nobody acted on, and the provider's
+retry was answered "duplicate, ignored" (a digital store #19). Stamp the event as processed after
+its side effects succeed, and let a repeat delivery finish any event that has no stamp. This is
+the other half of claiming each effect once.
+
+**To stop selling, close the order route on the server and leave the keys alone.** Hiding a
+button does not stop a typed address or a cached page. Pulling the payment keys would have made
+the refund webhook answer 503, so a refund would not have removed access (a course site #38).
+Use one switch that refuses the order route and redirects checkout, and keep the refund and
+dispute webhooks running.
+
+Seen again in the smaller products: amounts and currency in a live mobile app #20, #30; webhook
+contracts read from real payloads in a digital store #2, #19; one real payment through a new
+rail in a digital store #18 and a course site #2, #33; the exact form of an API option in
+a digital store #9.

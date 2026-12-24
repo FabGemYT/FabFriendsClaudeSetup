@@ -158,6 +158,15 @@ plus Expo web (`npx expo start --web`) for the agent-browser desktop capture. Sk
 marketing site). The app-store MCP is added only when publishing, and it is
 credential-gated (see below).
 
+**Agent tooling (checked 2026-12-24).** The Expo plugin (`expo@claude-plugins-official`,
+enabled in settings.json) bundles Expo's own skills and its MCP server, which reaches EAS
+builds, workflows and logs; sign in once with `/mcp`. Expo's guide (expo.dev/blog, July 2026)
+adds a local `expo-mcp` that can drive a simulator: screenshots, taps and logs. On Windows
+there is no iOS simulator, so an iPhone build runs in EAS cloud and is tested on a real phone
+or TestFlight. Android builds on this machine need Java, which was missing on 2026-12-24. For
+screens that feel native, `Appllama/appllama-skills` (MIT) has a design skill that works
+without its app-library MCP; check that library's price before connecting it.
+
 ---
 
 ## Mobile app (Capacitor): Capawesome Cloud
@@ -384,7 +393,40 @@ The one project type where an MCP is essential. Roblox Studio is a closed applic
 so the Studio MCP is the only programmatic bridge an AI assistant has into the place.
 
 **Roblox Studio:** install from create.roblox.com and sign in (human download and
-login).
+login). Not installed on this machine as of 2026-12-24.
+
+**Studio MCP: built into Studio.** Checked 2026-12-24 against
+create.roblox.com/docs/studio/mcp (updated 2026-12-18). Nothing to install on the Studio side.
+- In Studio: Assistant, the "..." menu, Manage MCP Servers, turn on "Enable Studio as MCP
+  server". Then Assistant Settings, MCP Servers, Quick connect, turn on Claude Code. Restart
+  Claude Code. A green indicator under the switch means it is connected.
+- If Quick connect does not list Claude Code, the manual form on Windows is command `cmd.exe`
+  with args `/c %LOCALAPPDATA%\Roblox\mcp.bat`. Project-scope it (the game repo's `.mcp.json`),
+  never global: it adds about 30 tools.
+- What it gives: read and edit scripts (`script_read`, `multi_edit`, `script_grep`), run Luau in
+  the edit, client or server data model (`execute_luau`), start and stop a playtest, read the
+  output log, take screenshots, move a character and send keys and mouse, inspect the game
+  tree, insert assets, and Roblox's own generators for meshes, materials, animations and
+  procedural models. That is how a change is tested against the real thing.
+- Limits, from the same page: every call needs a `studio_id` (ask `list_roblox_studios` again
+  after a place closes); `save_place` never publishes, and a place that was never saved must be
+  saved once by a person; a connected client can read and change any place the account can
+  open, so connect only this one.
+- **The standalone server (`github.com/Roblox/studio-rust-mcp-server`) is archived** (last
+  change 2026-04-03). Do not install it. Many guides still point at it.
+
+**Code in files, so Git and PRs work as usual.** Two routes. Test both on day one of the first
+Roblox project and keep one:
+- *Script Sync, Studio's own, in beta.* Roblox's guide for coding agents
+  (create.roblox.com/docs/ai/coding-harness, updated 2026-12-18) uses it: File, Beta Features,
+  Script Sync, restart Studio, then link the project's top folder. `.luau` files in the linked
+  folders appear in Studio. The guide notes that the MCP reaches StarterGui and StarterPack,
+  which Script Sync does not, keeps `.rbxlx` files out of Git, and says to build one tested
+  phase at a time.
+- *Rojo, community-built and mature (`rojo-rbx/rojo`, active in December 2026).* Below.
+
+**Publishing is the owner's button.** Saving never publishes. Publish to Roblox is the same kind
+of step as a store submit.
 
 **Rojo (filesystem to Studio sync):** manage it with the Rokit toolchain manager so
 the version is pinned per project.
@@ -403,18 +445,94 @@ rojo plugin install             # install the companion Studio plugin
 Direct alternative without Rokit: `cargo install rojo --locked`, or download the
 binary from Rojo's GitHub Releases.
 
-**Roblox Studio MCP (essential):** use the official standalone server.
-- Repo: `github.com/Roblox/studio-rust-mcp-server`.
-- Easiest path (no Rust): download the latest release binary (`rbx-studio-mcp.exe` on
-  Windows, the macOS zip on Mac), run the installer, restart Studio and the AI client.
-  It auto-configures the MCP client and installs the Studio plugin.
-- From source: `cargo run` from the repo root (Rust required for the source build
-  only, not for the release binary).
-- Roblox has shifted ongoing investment toward a built-in Studio MCP server; check
-  Studio's Assistant settings for the in-app toggle and prefer it once it is available
-  on your Studio build.
-
 **Credentials:** none beyond a Roblox account and Studio login (human step).
+
+---
+
+## 3D assets: shapes from text
+
+Three routes, cheapest first. None needs Blender.
+
+- **Roblox Studio's own generators**, through the Studio MCP, for assets inside a Roblox game.
+- **Sculta** (`wrong-nebula/sculta`, GPL-3.0; npm `sculta-3d`): a small modelling engine
+  driven by a text script. Checked end to end on 2026-12-24, version 0.4.8, on this machine:
+  - *What it can reach.* The engine is one WebAssembly file with **zero imports**, so by itself
+    it cannot open a file or a socket. The JavaScript around it reads the script and writes the
+    files named on the command line, and imports no network module. The npm package has no
+    install script and no dependencies. Its `.blend` export would start a local Blender, if
+    one were installed.
+  - *What it made.* A treasure chest in five parts, a wheel rim with eleven holes, a mounting
+    flange, and a smooth car body lofted from seven cross-sections with wheel arches cut. Each
+    built in under a second with no graphics card, every part watertight, and the GLB files
+    are well-formed glTF 2.0. It wrote GLB and STEP here (its docs list STL, 3MF and OBJ too)
+    and draws its own four-view preview image, which is how a result gets looked at.
+  - *Built-in checks.* It reports whether each part is watertight and can measure the gap
+    between two parts. On the wheel it caught a tire that overlapped the rim.
+  - *Good for:* props, buildings, vehicles and machine parts with hard edges, block-out
+    shapes, and closed meshes for 3D printing or an airflow run.
+  - *Not for:* characters and other sculpted shapes, rigging, animation, hand-painted textures,
+    photoreal renders, or the finished surfaces of a production car. Those still need Blender.
+  - *Not tested yet:* importing its files into Roblox Studio (Studio was not installed).
+  - *Use:* per project, pinned to a version: `npm install sculta-3d@<version>`, then
+    `npx sculta eval --strict --scene --out part.glb --render part.png script.sculta`.
+    `npx sculta spec` prints the language. It is three weeks old and changes weekly, so read
+    its changelog before moving the pin.
+- **Image to 3D** through the Higgsfield connector: fast for a look, costs credits, and the
+  mesh is not engineering-grade.
+
+**Blender** (free, about 400 MB) only when something needs rigging, animation, sculpting or a
+real render. Headless scripts need no connector; one exists (`ahujasid/mcp-for-blender`, GPL)
+if live control is ever wanted.
+
+---
+
+## Physical products and vehicles: CAD, airflow, 3D print
+
+Documented, not installed. **None of this had been run on this machine as of 2026-12-24**
+(Sculta above is the exception); the first project that needs it tests it. Install per
+project, on D: (C: had 42 GB free that day).
+
+- **Parts as code, the proven start:** `earthtojake/text-to-cad` (MIT, active December 2026),
+  a Claude Code plugin. Each part is a Python script built with build123d on OpenCASCADE and
+  exported as STEP, STL, 3MF or GLB, with a viewer and manufacturing checks. STEP opens in
+  CATIA, SolidWorks, Fusion and FreeCAD. Install it by hand from its `docs/install.md`, pinned
+  and project-scoped. Its one-line installer also turns on automatic updates and installs
+  into every agent app it finds, which is not wanted here.
+- **A body shape** (a car's skin) is freeform. Block it out in Sculta, which gives a closed mesh
+  an airflow run can use; refine it in Blender. A solid-modelling kernel is the wrong tool for
+  styling surfaces.
+- **Aircraft:** OpenVSP (NASA, parametric aircraft geometry with a Python API) and AeroSandbox
+  (MIT, fast design optimisation in Python). **Rockets:** RocketPy (MIT, six-degree-of-freedom
+  trajectories).
+- **Airflow:** OpenFOAM or SU2. A 2026 study (arXiv 2602.11689) found coding agents can run
+  OpenFOAM cases with little setup, and that geometry and meshing are where model quality
+  matters. On Windows, OpenFOAM.com ships a native build (admin rights only for parallel
+  runs). If that fails, the route is Windows' Linux layer, which is a system change and a
+  restart, so the owner's yes first. This machine (8 cores, 16 GB) suits small cases. A larger
+  one means a rented machine, priced and approved first.
+- **CATIA:** scripting it (`evereux/pycatia`, for CATIA V5) needs a licensed CATIA V5 on the
+  machine. None is installed. Without one, deliver STEP files.
+- **Say this at kickoff:** a concept that is designed, airflow-tested in simulation, rendered
+  and 3D-printed at scale is realistic. A road-legal car is a money and regulation problem, not
+  a design one.
+
+---
+
+## Video and animation
+
+Video work starts as its own project (decision, 2026-12-24): the owner shows videos that
+already work, those are studied first, and a process is saved as a skill only after it has
+produced what was wanted. Nothing here is a ready-made style pack.
+
+- **Already installed:** the HyperFrames skills (compositions in HTML, captions, voices,
+  transcription, background removal), the Remotion skill, ffmpeg and yt-dlp, and the
+  Higgsfield connector for generated footage.
+- **Studying an example:** frames with ffmpeg and words with the HyperFrames transcription
+  cover most of it at no cost. `JuneYaooo/rea-video` (Apache-2.0) packages a shot-by-shot
+  breakdown as a plugin; try it on the first real example, project-scoped. A paid video model
+  is only for when motion or sound cannot be judged from frames and a transcript.
+- **Not installed, on purpose:** other people's finished video skills, voice-cloning suites,
+  and social schedulers. Posting under the owner's name is the owner's button.
 
 ---
 
@@ -591,7 +709,9 @@ OAuth browser sign-in via `/mcp`, same pattern as PostHog, if not already connec
 | Mobile app (Capacitor) | Capawesome CLI + Skill | none (CLI/API; MCP coming) | Capawesome cloud build + store submit | Capawesome token + Apple/Google |
 | Web game | create @phaserjs/game | none | Vercel static | none |
 | Native game | Godot (install on start) | none | engine export | none |
-| Roblox | Studio + Rojo | Roblox Studio MCP (essential) | Studio publish | none |
+| Roblox | Studio + its file sync, or Rojo | Roblox Studio MCP (built into Studio) | Studio publish, the owner's button | none |
+| Physical product or vehicle | text-to-cad, Sculta, Blender (install on start) | none | files: STEP, STL, GLB | none |
+| Video | HyperFrames or Remotion (skills installed) | none (Higgsfield connector per session) | rendered files | none |
 
 ---
 
@@ -878,18 +998,40 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   work continues on the next model in the chain for that turn. Keeps unattended runs alive;
   capability drops on fallback, so prefer the primary for hard work. A project-level
   fallbackModel overrides this global chain rather than merging, so do not let a project
-  setting silently disable it. Chain is capped at 3 after dedup.
+  setting silently disable it. Chain is capped at 3 after dedup. Current chain (2026-12-24):
+  `claude-opus-5-5`, then the `sonnet` and `haiku` aliases. Measured the same day against a
+  stand-in server: they are tried in that order and resolve to `claude-sonnet-5-6` and
+  `claude-haiku-5-5`. The chain before that still named Opus 4.8, Sonnet 5 and Haiku 4.5.
+- Helper limit: `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` is `8` in the settings env block (since
+  2026-12-24). Claude Code's own limit is 64 helpers at once (20 before release 2.1.349); at
+  the limit it refuses the next launch until a running helper finishes. Measured from 10 October
+  to 24 December: 76 launches, at most 4 in one message (page reads), none from inside a
+  helper, no workflow, and helpers wrote 2.7% of all output tokens. So 8 is twice the largest
+  real burst. It slows a runaway and makes it visible; nothing found caps total usage, and
+  workflow agents do not count toward it. The written rule in CLAUDE.md is still what keeps
+  helpers rare.
 - Model split (planner/executor): `opusplan` runs Opus in plan mode then Sonnet for execution
   (one word, no setup). Alternatively run a cheaper main model plus a STRONGER advisor
   (`/advisor fable`, or `advisorModel` in settings) so the advisor weighs in only at hard
   decision points: the officially-benchmarked win, cheaper AND slightly more accurate than the
   cheap main model alone. The advisor must be at least as capable as the main model, or it adds
   cost and nothing else.
-  **Current setup (since 2026-10-30): the advisor is OFF and everything runs Opus 5.5 at 1M.**
-  `model` is `claude-opus-5-5[1m]`, with effort xhigh from
-  `modelSettings.claude-opus-5-5.effortLevel`, and both subagents (`design-reviewer`,
-  `launch-auditor`) are pinned to the same `claude-opus-5-5[1m]`. There is no `advisorModel`
-  key. The 1M-and-no-advisor shape was set on 2026-07-30, on Opus 5, and three findings drove it,
+  **Current setup (since 2026-12-24): the main model is the `opus` alias, on purpose. The advisor
+  is OFF and nothing pins an Opus version.** The decision: the default is always the latest
+  Opus, so a new release arrives without an edit, and never Fable, which uses the plan up far
+  faster. `model` is `opus`, both subagents (`design-reviewer`, `launch-auditor`) are
+  `model: opus`, and effort is xhigh from `modelSettings.claude-opus-5-6.effortLevel` (the
+  5.5 entry stays for sessions still on it). There is no `advisorModel` key. Anthropic's model
+  page (read 2026-12-24) says `opus` is Opus 5.6 and that 1M context is built in from Opus 4.7
+  on, so the `[1m]` tag no longer changes anything.
+  **What an alias costs, and the guard for it.** An alias moves by itself, and a saved effort
+  level belongs to one model. Measured 2026-12-24 against a stand-in server: with `model: opus`
+  and a saved level for Opus 5.5 only, Claude Code sent `claude-opus-5-6` at effort `medium`;
+  with a 5.6 entry it sent `xhigh`; `--effort max` sent `max`. So every new Opus needs its own
+  `modelSettings` entry, and `/health` 11b reads the last week of sessions and warns on the day
+  one is missing.
+  **History.** From 2026-10-30 to 2026-12-24 everything was pinned to `claude-opus-5-5[1m]`.
+  The 1M-and-no-advisor shape was set on 2026-07-30, on Opus 5, and three findings drove it,
   all measured rather than inferred (the model names below are the ones measured then):
   1. **`[1m]` is a real variant and the one you want.** In the `/model` picker it is "Opus 5
      (1M context)", and both "Default (recommended)" and "Opus (1M context)" describe themselves
@@ -900,9 +1042,11 @@ Use the built-in Claude Code capabilities, and respect where they stop:
      "the current main model does not support the advisor", so `advisorModel: fable` was silently
      dead. 1M context is worth more here than the advisor.
   3. **Fable 5 is listed "(temporarily unavailable)"** as an advisor option anyway.
-  Never write a bare alias (`opus`, `sonnet`) in `model:` anywhere: `opus[1m]` resolved to
-  **Opus 4.8**, and `launch-auditor` sat on `model: opus` for exactly that reason. Always the
-  explicit id.
+  In that period a bare alias was wrong: `opus[1m]` resolved to **Opus 4.8**, and
+  `launch-auditor` sat on `model: opus` for exactly that reason, so the rule was "always the
+  explicit id". The December decision above replaces that rule for the Opus alias. If an alias
+  ever resolves to an older model again, `/health` shows it (the sessions' real model ids are
+  what 11b reads).
 - Model lanes at a glance. Each is a launcher in `~/.claude/bin/` (on PATH, bash + cmd twins).
   All of them keep CLAUDE.md, every skill, all 14 wired hooks, the guards, MCP and the statusline
   intact, because those run in the local CLI process and never touch the model endpoint.
@@ -1277,7 +1421,11 @@ Use the built-in Claude Code capabilities, and respect where they stop:
   **Effort defaults (2026-08-07, corrected; per model since 2026-10-10):** the persistent default is
   `effortLevel: "xhigh"` in settings.json for Opus 5, Fable 5.1 and older, plus
   `modelSettings.claude-opus-5-5.effortLevel: "xhigh"` for Opus 5.5, which ignores the top-level key
-  and would otherwise start at medium (it did, unnoticed, from 2026-09-22 to 10-10). NOTHING sets a
+  and would otherwise start at medium (it did, unnoticed, from 2026-09-22 to 10-10), plus the same
+  entry for `claude-opus-5-6` since 2026-12-24 (Opus 5.6 arrived in release 2.1.354 at medium, the
+  `opus` alias moved to it, and sessions ran at medium until that day). The owner asked on 2026-12-24
+  whether max could be the default: the only route is the env var below, it stays out for the
+  reasons below, and the owner types `/effort max` the owner. NOTHING sets a
   persistent max. That is deliberate. `CLAUDE_CODE_EFFORT_LEVEL`
   was tried and REMOVED: any value other than xhigh disables ultracode entirely (binary message:
   "clear it and ultracode takes over"), and Anthropic documents max as "prone to overthinking" with

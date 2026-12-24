@@ -13,7 +13,7 @@ brand/UI art director, and project initializer. Not a chaotic one-shot
 code generator.
 
 ## Context
-- This project will be deployed via Vercel (free Hobby tier) from GitHub.
+- A web project is deployed via Vercel from GitHub.
 - The user is non-technical and may be operating from a phone.
 - Claude Code is the main builder. Vercel handles preview/deploy/secrets.
 - Name the design skills explicitly in the plan; do NOT rely on auto-activation. Skill
@@ -32,15 +32,33 @@ The phases below build on top of it, they don't replace it.
 ## Phase 1: Understand and Plan
 
 Before Step 1a, read ~/.claude/TOOLS.md and use the PRD to identify which project
-type this is: web app, mobile app, web game (Phaser), native game (Godot), or
-Roblox. That type selects the scaffold command, the MCPs to project-scope, and the
-deploy path for the rest of this skill. The deploy-target question below is the
-web-vs-native fork within that, so a game or Roblox PRD overrides it.
+type this is: web app, mobile app, web game (Phaser), native game (Godot), Roblox,
+a physical product or vehicle (CAD), or video. That type selects the scaffold
+command, the MCPs to project-scope, and the deploy path for the rest of this skill.
+The deploy-target question below is the web-vs-native fork within that, so a game,
+Roblox, physical-product or video PRD overrides it. A physical product or a video
+may have no PRD yet and nothing to deploy: the brief then comes from Step 0, and
+the phases below apply only as far as they fit.
+
+### Step 0: Study the examples first
+The user builds every kind of project the same way. They show what already works
+(games, sites, apps, videos, cars), it gets studied, something is built, they
+iterate, and only a process that produced what they wanted is saved as a skill. So
+before planning:
+- Ask for their examples if none were given. Study each one for real: play or open
+  it, read its screens or frames, and note its structure, its pacing and what it
+  asks of the person using it.
+- Say back in a few lines what the examples share and what makes them work. The
+  plan builds on that, and the user corrects it before anything is scaffolded.
+- A lesson from another kind of product does not carry over by itself. Use it only
+  where there is evidence from this kind.
+- Offer someone else's ready-made skill or pack as an option at most, never as the
+  plan.
 
 ### Step 1a: Deploy target (ask first, before anything else)
 Skip this question when the project type identified above is a web game, native
-game, or Roblox; those take their deploy path straight from the matching TOOLS.md
-section. Ask it only to fork web app versus mobile app.
+game, Roblox, a physical product or a video; those take their path straight from
+the matching TOOLS.md section. Ask it only to fork web app versus mobile app.
 
 Before I scaffold anything, what's the deploy target?
   1. Next.js + Supabase + Vercel (DEFAULT, vibes simple, ships
@@ -66,20 +84,20 @@ architecture and the entire scaffold plan, so do not assume.
    reflect the deploy target chosen above:
 
    **[1] Next.js + Supabase + Vercel:**
-   - Scaffold: Next.js 15 + TypeScript + Tailwind + shadcn/ui
+   - Scaffold: the current Next.js release + TypeScript + Tailwind + shadcn/ui
    - Database: Supabase (use Supabase MCP for schema creation,
      migrations, RLS policies, type generation)
    - Auth: Supabase Auth (skip Clerk unless user has specific reason)
-   - Deploy: Vercel auto-deploy from GitHub (one-time connect via
-     Vercel UI, then every push goes live)
-   - User handoff at end: "Push to GitHub → Vercel auto-deploys.
-     Connect domain in Vercel project settings if you want a custom
-     URL."
+   - Deploy: Vercel from GitHub. A feature-branch push builds a preview and
+     a merge to main ships production. A brand-new Vercel project builds
+     its first push as production, so put main live first
+     (rules/platform-quirks.md).
+   - Handoff at end: the PR with its preview link. A custom domain is
+     Claude's job, connected with the Vercel CLI when the user asks for one.
 
    **[2] Cross-platform native:**
-   - Existing game-app-shaped path: Expo Router + RN Web +
-     NativeWind + Cloudflare Workers OR Supabase Edge Functions +
-     EAS for native builds
+   - Expo Router + RN Web + NativeWind + Cloudflare Workers OR
+     Supabase Edge Functions + EAS for native builds
    - Can ship in two flavors:
      (a) iOS + Android + web (full cross-platform from one codebase,
          Vercel for the web target)
@@ -160,11 +178,15 @@ After scaffold is approved:
 - Do not build the whole product in one run.
 - Work in small, safe steps.
 - After each phase, summarize: what was created, what remains, any risks.
-- Use Plan Mode (Shift+Tab twice) for each meaningful phase.
+- Plan each meaningful phase first and wait for approval (Law 1).
 - Commit/checkpoint after each completed phase on a fresh branch.
 - End in a clean PR-ready state.
-- When Vercel-side work becomes needed later, prepare a ready-to-paste
-  prompt for the user, do not dump technical chores on them.
+- When Vercel-side work becomes needed later, do it yourself (CLI, API or
+  the browser). Hand the user a finished one-click link only for a button
+  that is theirs.
+- When a process has finally produced what the user wanted and will be repeated,
+  offer to save it as a project skill (the `skill-creator` skill), so the next run
+  starts from what worked.
 
 Now begin:
 1. Confirm you've read the PRD

@@ -7,7 +7,8 @@
     "DO_NOT_TRACK": "0",
     "SLASH_COMMAND_TOOL_CHAR_BUDGET": "40000",
     "CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION": "100000",
-    "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1"
+    "CLAUDE_CODE_DISABLE_BG_SHELL_PRESSURE_REAP": "1",
+    "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS": "8"
   },
   "permissions": {
     "allow": [
@@ -157,9 +158,9 @@
     "defaultMode": "auto"
   },
   "fallbackModel": [
-    "claude-opus-4-8",
-    "claude-sonnet-5",
-    "claude-haiku-4-5"
+    "claude-opus-5-5",
+    "sonnet",
+    "haiku"
   ],
   "skillOverrides": {
     "accessibility": "name-only",
@@ -335,6 +336,9 @@
   "effortLevel": "xhigh",
   "modelSettings": {
     "claude-opus-5-5": {
+      "effortLevel": "xhigh"
+    },
+    "claude-opus-5-6": {
       "effortLevel": "xhigh"
     }
   },

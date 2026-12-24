@@ -16,15 +16,17 @@ exact surface.
 ## What this is, and is NOT
 
 IS: a post-draft polish pass for standalone published copy (posts, captions, descriptions,
-emails, blog/ad copy). It enforces the CLAUDE.md rails (no em dashes, no AI-slop phrasing,
-concise, direct) as hard defaults on every format, then layers the per-platform fix on top.
+emails, blog/ad copy). It enforces the house rails from the Direct output style and
+rules/the-goal.md (no em dashes, no AI-slop phrasing, concise, direct) as hard defaults on
+every format, then layers the per-platform fix on top.
 
 IS NOT:
 - Not a generator. If the text is being written fresh, stay out; come back once a draft exists.
 - Not for UI microcopy (labels, errors, empty states, button text). That is `impeccable`.
 - Not for drafting long-form from scratch. That is `blogs` / `homepage`. Those WRITE; unslop POLISHES their output.
 
-Relationship to the rest of the system: CLAUDE.md rails are inherited as non-negotiable defaults
+Relationship to the rest of the system: the house rails (Direct output style, rules/the-goal.md)
+are inherited as non-negotiable defaults
 (the em-dash rule is verbatim). `impeccable` owns UI and visual slop; `unslop` owns published text.
 The two never overlap: UI strings go to impeccable, copy goes here.
 
@@ -74,7 +76,7 @@ Note: this list drifts per model and is partly suppressed in current models. Tre
 
 ### C. Punctuation and formatting (always fix, regardless of clustering)
 
-- Em dashes: remove every one. Hard rule, inherited from CLAUDE.md. Replace with a comma, a period, parentheses, or a rewrite. This is checked first and last.
+- Em dashes: remove every one. Hard rule, inherited from the Direct output style and rules/the-goal.md. Replace with a comma, a period, parentheses, or a rewrite. This is checked first and last.
 - Emoji used as bullets or a per-line ladder (the rocket / check / bulb stack). Remove the ladder; keep at most a few emoji only where the platform's native (see the table).
 - Hashtag walls. Trim to the platform's policy below.
 - Over-bolding, Title Case Headings In Body Copy, and unnecessary numbered lists where prose reads better.

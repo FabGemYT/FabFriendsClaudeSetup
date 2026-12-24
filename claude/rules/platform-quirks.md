@@ -89,6 +89,120 @@ the port dropped and lowercased; test it with `matchHas` from
 offer: they do not say which address cron jobs are called on, and a redirect could stop them
 without a word. After the deploy, `curl -sI` both hosts: noindex on the vercel.app one only.
 
+Items 11 to 26 were mined from the PR history of every project in December 2026.
+
+**11. Work fired after the response with a bare `void` promise may never run.** A serverless
+function can be frozen the moment its response is sent. Memory writes registered inside a
+stream callback never ran, a card-declined email was never sent, and 169 welcome emails, one
+signup in eight, never went out; the first fix had covered billing emails and missed these
+(a live web game #2, #197, #245). Register post-response work with `after()` before returning, log its
+failures, and keep a test that fails on a statement-level email or push without it.
+
+**12. Next reads route segment config without running the module.** `export const maxDuration =
+A_SHARED_CONSTANT` failed every production build for an hour, so nine merged PRs did not ship.
+The build had passed on a branch without that line (a live web game #258). Write `maxDuration`,
+`revalidate` and the like as plain numbers, check them against the shared constant in a test,
+and build the merged result before calling it done.
+
+**13. Decide per-request facts on the server, and never read a server env var in client code.**
+A client component read a flag that was not `NEXT_PUBLIC_`, found `undefined`, failed open and
+showed live buy buttons on a closed store. A client-side app check painted the wrong content
+for a frame. `headers()` in a shared footer made the browse and pricing pages dynamic (a live web game
+#136, #153, #165, #204, #223, #224). Gate in middleware for prerendered pages and pass server
+flags down as required props.
+
+**14. A missing production env var must fail loudly.** Production `NEXT_PUBLIC_SITE_URL` was
+localhost, so the sitemap, the canonicals and the share tags all pointed at localhost. Store
+credentials were never added to production, so "Restore purchases" and a daily store check did
+nothing, without a word (a live web game #82, #228). For each variable a change reads, run
+`vercel env ls production`, curl the live output after the deploy, and throw or alert when a
+required key is missing instead of returning null.
+
+**15. One slow loop in a cron starves everything queued behind it.** A nightly job ran fifty
+7-second calls one after another, hit the 300-second limit, and the renewal emails, win-back
+emails and push sweep behind it never ran (a live web game #171). Put money and messaging first, batch
+slow calls a few at a time, and stop the loop on a wall clock well under the limit (the fix
+ran five at a time and stopped at 240 seconds).
+
+**16. A scheduled job that dies leaves no trace.** Two nightly jobs hit their 5-minute limit
+every night from mid-October, and Vercel kept no record of it, so win-back emails, a credit
+alarm and a price watch stopped without a word. The morning check then timed out too (a live web game
+#516, #544). Have every job write a "finished" row as its last step, flag any day with fewer
+finishes than were scheduled, and log each job's runtime.
+
+**17. Functions run far from the database until they are pinned next to it.** Functions had run
+in Washington with the database in Tokyo since launch: the turn's first word came 1.4 seconds
+late and a page took 3.3 seconds instead of 1.7. Next's per-page region setting was not
+honoured (a live web game #516, #517, #536). Pin cron and database-heavy routes to the database's
+region in `vercel.json`, confirm it in the `x-vercel-id` header, and guard the setting with a
+test. `rules/vercel-cost.md` has the cost side of regions.
+
+**18. In middleware, check the Supabase session locally.** Middleware called `getUser()`, a
+network call to the Auth server, before about 280,000 requests a day and never used the result.
+`getClaims()`, a local signature check with a cached key, halved the response time (a live web game
+#584). Call `getUser()` only in routes that need a verified user.
+
+**19. A replaced image or asset gets a new filename.** Browsers, CDNs and mail clients keep old
+copies: redrawn pictures would have kept showing the old ones for up to 31 days under the same
+names (a live web game #496, #545, #584). Put a version in the path whenever content changes, and never
+overwrite a cached file in place.
+
+**20. A `transform` on an ancestor captures `position: fixed`.** A sticky action bar pinned
+halfway down the page because a utility class left a transform on its wrapper, and its empty
+observer target would never have fired. A JS-driven entrance animation froze half-faded when
+the page opened in a background tab (an online store #81, #82, #83). Render fixed elements outside
+transformed wrappers, give observer targets a height, do entrances in CSS, and look at the
+real render. Layers are the same family: dialogs sat on a higher layer than menus, so a list
+opened inside a dialog was hidden behind it, and of the 34 people who switched that feature
+on, one managed to pick a value (a live mobile app #2, #154). Keep one written layer scale with menus
+above dialogs, and click a menu inside a dialog in a browser test.
+
+**21. A network fetch at build time is retried, and a rejected promise is never cached.** A
+font fetch timed out during a production build, so a merged PR did not go live until the
+deploy was retried by hand (an online store #95, #105). Retry timeouts and 5xx with backoff, fail at
+once on 404, and drop failed entries from the cache.
+
+**22. A cached page whose loader swallows a database error caches the error.** During a
+70-second database blip a page was cached for a day without its counts. Later 381 renders
+across about 150 pages were cached as "not found", some as a 404 or `noindex`, while a search
+crawler was reading them (a live mobile app #141, #184). In a cached or ISR page, throw on any database
+error so Next keeps the last good copy, retry once, and test each loader with the database
+switched off.
+
+**23. An iPad says it is a Mac, and a browser can add another vendor's API.** Since iPadOS 13
+an iPad reports itself to websites as a Mac, so a phone check switched a sensor feature off on
+every iPad. When Chrome added Apple's motion-permission function, a page that read its presence
+as "iPhone" turned an Android compass from a random zero (a live mobile app #187, #219). Detect the
+capability you need (the reading itself, touch points), keep one tested helper, and re-test
+when browsers update.
+
+**24. A lockfile regenerated on Windows drops the Linux-only packages CI needs.** An install
+step failed on Linux for weeks because optional platform packages were never written into a
+lockfile made on Windows, and the trap came back in two later PRs (a live mobile app #65, #93, #219).
+Regenerate the lockfile in a Linux job, and keep a CI preflight that fails with that
+instruction. Executable bits and paths go the same way: scripts committed from Windows as 644
+never ran on a Unix clone, three times, and `cap sync` on Windows wrote backslash paths into a
+Swift package file (the harness #34, #48, #53; a live mobile app #33, #41). Set the bit with
+`git update-index --chmod=+x`, and search generated native files for backslashes before
+committing.
+
+**25. A raw NUL byte in a source file makes Git show every diff of it as binary.** Every PR on
+one core file rendered as "Binary files differ", and a revert that one PR reported had never
+happened (a live mobile app #89, #92). Write control characters as escapes, and keep a test that scans
+source files for any control character other than tab and newline.
+
+**26. On prebuilt pages, the first visit after a data change gets the old page.** Refreshing a
+prebuilt product page at once made it return 404 and stay that way, twice. After a restock only
+three pages were refreshed, so the cart, opened for the first time three days later, showed a
+size as sold out with a total of Rs 0 while 9 were in stock (a second online store #18, #21, #26).
+Revalidate in the background, then have a job open every page that shows that data before
+buyers and crawlers do, and test the first load after a change, not the second.
+
+Seen again in a third product: item 11 in a live mobile app #25, #26, #99, and item 17 in a live mobile app #2.
+In the smaller products: item 12 in a live mobile app #38, #39; item 14 in a course site #1, #12 and
+a digital store #5; item 16 in a digital store #19, #20 and a live mobile app #80; item 20 in
+a course site #26, #38 and a digital store #13.
+
 **The general rule behind all of them: if a failure would be invisible, go and look.** Query the
 live table, dump the header, replay the real function over real rows. Every number in this section
 came from measuring, and several contradicted what the code's own comments claimed.

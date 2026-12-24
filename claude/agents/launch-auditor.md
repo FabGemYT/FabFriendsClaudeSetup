@@ -100,7 +100,7 @@ Do not run web-only checks on a native-only project, or vice versa.
 - [ ] Versioning strategy chosen (autoIncrement vs manual) and documented
 - [ ] App Store Connect listing draft (name, subtitle, description, keywords, category, screenshots for all required device sizes, age rating questionnaire complete)
 - [ ] Google Play Console listing draft (short + full description, screenshots, content rating, data safety form)
-- [ ] Production EAS build succeeds: `eas build --profile production` (both platforms)
+- [ ] A production EAS build has succeeded recently for both platforms: read `eas build:list`. Do NOT start a build from this audit: it spends build credits, can bump the build number, and nobody is there to say yes. If there is none, report "production build not verified"
 - [ ] Submission preflight: `eas submit --dry-run` for both platforms
 
 #### 2c. Capacitor / Capawesome Readiness (webview and hybrid apps)
@@ -110,7 +110,7 @@ Do not run web-only checks on a native-only project, or vice versa.
 - [ ] Android `assetlinks.json` fingerprints and iOS associated-domains match the production signing identity (deep links / app links)
 - [ ] OAuth and session handling work inside the webview (cookies, redirect URIs registered for the app scheme)
 - [ ] Capawesome configured if used: signing identities uploaded once, `CAPAWESOME_TOKEN` stored as a secret (never committed)
-- [ ] No-Mac build path verified: `npx @capawesome/cli apps:builds:create --platform ios` (and android) succeeds
+- [ ] No-Mac build path verified from the result of the latest Capawesome cloud build for ios and android. Do NOT start a new cloud build from this audit, for the same reason; if there is none, report "not verified"
 - [ ] Store readiness shared with 2b (icons, splash, privacy URL, listings, age rating); Capawesome builds and submits, but store review stays human
 
 ### 3. Conversion / Trust

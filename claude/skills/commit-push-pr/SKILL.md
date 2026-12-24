@@ -30,15 +30,11 @@ Using the context above:
 1. Verify there ARE uncommitted changes. If working tree is clean and 
    no unpushed commits exist, report that and stop — nothing to do.
 
-1b. **Verify a green build BEFORE committing (app repos only).** If `package.json`
-   defines them, run the build/typecheck/test scripts and STOP on failure; do not
-   commit broken code:
-   ```bash
-   npm run typecheck 2>/dev/null; npm run build 2>/dev/null; npm test 2>/dev/null
-   ```
-   Run whichever exist (skip cleanly if a script is absent). On any failure, surface
-   the error and STOP, do not commit or push. Skip entirely for non-app repos
-   (docs/config, like this backup) that have no build.
+1b. **Verify a green build BEFORE committing (app repos only).** Run each of
+   `npm run typecheck`, `npm run build` and `npm test` that `package.json` defines,
+   one command at a time, and read its output and exit code. On any failure,
+   surface the error and STOP, do not commit or push. Skip entirely for non-app
+   repos (docs/config, like this backup) that have no build.
 
 1c. **Reconcile Vercel env (Vercel-linked app repos).** If `.vercel/` exists and this
    change added or relies on a new env var, reconcile per the deploy-to-vercel skill
