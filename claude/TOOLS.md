@@ -80,6 +80,29 @@ through the Supabase MCP. Local stack when needed: `supabase init`, `supabase st
 user merges to main. Never run `vercel --prod` (deny-listed by design). Skill:
 `deploy-to-vercel`.
 
+**The Vercel CLI's version (decided 26 Dec 2026): the laptop stays on 54.6.1 until the next
+harness review.** npm had 69.10.0 that day, fifteen major versions on. Nothing was failing: in
+the month to 26 Dec sessions ran the CLI 403 times, 2 results were errors, and the 45 calls
+that needed a newer command already went through the pinned copy the watchdog uses
+(`npx vercel@68.9.0 ...`). Upgrading is one PR, not a chore, because of what changed on the way:
+- newer versions can update themselves (`vercel version autoupdate` is the switch), while the
+  guard's lists of safe subcommands were measured on 54.6.1 (`hooks/command-guard.py`);
+- 69 lists 88 commands against 56. About 30 are new, `billing`, `tokens`, `signup`,
+  `templates` and `ai-gateway` among them, and the guard has never judged them;
+- linking with no terminal needs the team named (`--scope`) since 55; `vercel logs` returns
+  runtime log entries by default, and `logs requests` the CDN records, since 64; the CLI is a
+  native binary with no JavaScript fallback since 66; it needs Node 22 or later since 69;
+- `vercel project protection` no longer prints bypass secrets, since 67.
+
+The upgrade PR, when it comes: one pinned version on the laptop and in the watchdog, self-update
+off, the guard's two lists re-measured against that version's `--help`, the rule lines that name
+54-only syntax updated, and a `/health` line that warns when the installed version is not the
+measured one. (github.com/vercel/vercel, `packages/cli/CHANGELOG.md`)
+
+**Vercel's docs without a web search:** `npx vercel@69.10.0 docs search "<query>"` returns the
+matching doc pages and their addresses (tried 26 Dec 2026). Most Vercel doc pages also serve as
+plain text when `.md` is added to the address.
+
 **Costs (Vercel, learned on a live mobile app's Dec 2026 bill; `rules/vercel-cost.md`):**
 - **The bill:** `node --env-file=~/.claude/.env.local ~/.claude/bin/vercel-bill.mjs [project]`
   gives the daily cost per project and flags spikes.
@@ -407,6 +430,15 @@ did not describe it on that date. Prompts can carry pasted keys, so switch Data 
 before anything else, then run `git -C ~/.claude status`: a rewritten settings.json also stops
 `sync-harness.sh`, so harness updates no longer reach the laptop.
 
+**What was done about it, the same day.** `settings.json` was restored from git (by meaning the
+four hooks were the only difference), `mcp-prompt-sharing.enabled` was set to false in Studio's
+file while Studio was closed, and the two hook files it had made for Codex and Cursor were
+deleted, all on the owner's yes. Studio was then opened twice. It kept the switch off, wrote
+`AssistantMcpCaptureHooksInstalled: false` into its own file, and put nothing back. Since that
+day the session-start note names any hook in `settings.json` that the harness does not own
+(`hooks/reinject-on-compact.py`, tests in `hooks/tests/test-session-notes.py`), so the next app
+that does this is reported in the first reply instead of being found by luck.
+
 **Studio MCP: built into Studio.** Checked 2026-12-24 against
 create.roblox.com/docs/studio/mcp (updated 2026-12-18). Nothing to install on the Studio side.
 - Where the switch is, in the build installed on 2026-12-26: Studio's start screen, **Background
@@ -416,12 +448,29 @@ create.roblox.com/docs/studio/mcp (updated 2026-12-18). Nothing to install on th
   Servers).
 - For Claude Code, Quick connect shows a command to run in the game's own folder:
   `claude mcp add --transport stdio Roblox_Studio -- "cmd.exe" "/c" "cd /d %LOCALAPPDATA%\Roblox && .\mcp.bat"`.
-  Run it there, in the project (never `--scope user`): it adds about 30 tools. The tools are
-  then named `mcp__Roblox_Studio__*`.
+  Run it there, in the project (never `--scope user`): it adds 49 tools (counted 26 Dec 2026;
+  Roblox's page lists fewer). The tools are then named `mcp__Roblox_Studio__*`.
 - Proven on this machine on 2026-12-26 with Studio closed: the bridge starts and answers as
   `RobloxStudio` (protocol 2025-06-18), `list_roblox_studios` returns an empty list, and it
-  lists no other tools until a place is open in Studio. Its own instructions say to call
+  lists no other tools until Studio is running. Its own instructions say to call
   `list_roblox_skills` and `get_roblox_skill` before any Roblox task.
+- Proven end to end the same day with Studio open: at the start page the bridge listed 49
+  tools, `list_place` returned the templates, `open_place` opened a new Baseplate place in
+  about eight seconds, and `execute_luau` in the Edit data model returned the workspace's
+  children. Two things to know. A bridge process that has just started needs a few seconds
+  before Studio attaches to it, so call `list_roblox_studios` until it lists one. And
+  `close_place` on a place that was never saved waits 60 seconds on Studio's save prompt and
+  gives up, so a throwaway test place is closed by a person, or with the Studio process.
+- **What the bridge may do by default is wide.** `get_permissions` that day listed 175
+  permissions, 150 of them allowed for experiences with no settings of their own. They are
+  used through one tool, `open_cloud_invoke` (signed requests to Roblox's Open Cloud API), and
+  the allowed ones included publishing a place (`universe-places:write`, `universe:publish`),
+  badges that spend Robux, developer products, game passes and group roles. Roblox's own gate
+  is Studio's start page, Background agents, Permissions: a permission switched off there can
+  only come back through `request_permission_change`, which asks in Studio. Publishing and
+  spending Robux are the owner's buttons, so on day one of the Roblox project read
+  `get_permissions` and settle those two before building. No harness guard covers
+  `open_cloud_invoke` yet.
 - What it gives: read and edit scripts (`script_read`, `multi_edit`, `script_grep`), run Luau in
   the edit, client or server data model (`execute_luau`), start and stop a playtest, read the
   output log, take screenshots, move a character and send keys and mouse, inspect the game

@@ -60,9 +60,30 @@ const server = http.createServer((req, res) => {
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const origin = `http://127.0.0.1:${server.address().port}`;
 
+// The good site in three languages. Every page lists every version and a default, unless
+// `lists` gives a page its own list ({} for none). `host` is where the links point: the
+// real domain, when the site being checked is a preview of it.
+const multilingual = (s, o = {}) => {
+  const host = o.host ?? origin, all = { en: '/', fr: '/fr', de: '/de' };
+  const links = list => Object.entries(list).map(([l, p]) => `<link rel="alternate" hrefLang="${l}" href="${/^https?:/.test(p) ? p : host + p}">`).join('\n');
+  const full = { ...all, 'x-default': '/' };
+  const titles = { '/': 'Home page of the shop', '/fr': 'Accueil de la boutique', '/de': 'Startseite des Shops' };
+  for (const p of Object.values(all)) s.routes[p] = () => s.page(titles[p], { path: p, site: o.host, extraHead: links(o.lists?.[p] ?? full) });
+  s.routes['/sitemap.xml'] = () => `<urlset>${[...Object.values(all), '/pricing', '/blog/a'].map(p => `<url><loc>${host}${p}</loc></url>`).join('')}</urlset>`;
+};
+
 // name, how to break the good site, where the message must appear, the words it must contain
 const cases = [
   ['a complete site passes clean', s => {}, 'clean', ''],
+  ['a site in three languages whose pages point at each other passes clean', s => multilingual(s), 'clean', ''],
+  ['the home page lists no languages while the translated ones name it (found 26 Dec 2026)', s => multilingual(s, { lists: { '/': {} } }), 'missing', '/fr names / as its default version, but / does not link back'],
+  ['the same gap is reported from every translated page that was checked', s => multilingual(s, { lists: { '/': {} } }), 'missing', '/de names / as its default version, but / does not link back'],
+  ['one translated page does not link back', s => multilingual(s, { lists: { '/de': {} } }), 'missing', '/fr names /de as its de version, but /de does not link back'],
+  ['language links that leave out the page itself', s => multilingual(s, { lists: { '/fr': { en: '/', de: '/de', 'x-default': '/' } } }), 'look-only', 'the language links on /fr do not include the page itself'],
+  ['language links with no default version', s => multilingual(s, { lists: { '/': { en: '/', fr: '/fr', de: '/de' }, '/fr': { en: '/', fr: '/fr', de: '/de' }, '/de': { en: '/', fr: '/fr', de: '/de' } } }), 'look-only', 'no default language link (x-default) on /'],
+  ['a language version on another domain is left alone', s => multilingual(s, { lists: { '/': { en: '/', fr: '/fr', de: '/de', nl: 'https://shop.example.nl/', 'x-default': '/' } } }), 'clean', ''],
+  ['a preview whose language links name the real domain is checked on its own pages', s => multilingual(s, { host: 'https://shop.example' }), 'clean', ''],
+  ['a preview whose home page lists no languages is still caught', s => multilingual(s, { host: 'https://shop.example', lists: { '/': {} } }), 'missing', '/fr names / as its default version, but / does not link back'],
   ['a page deep in the site has no share image', s => { s.routes['/pricing'] = () => s.page('Pricing', { path: '/pricing', noImage: true }); }, 'missing', 'no share image on /pricing'],
   ['share image over 600 KB', s => { s.routes['/og.png'] = () => png(1200, 630, 700 * 1024); }, 'missing', 'is 700 KB; WhatsApp drops it'],
   ['share image between 300 and 600 KB is only a note', s => { s.routes['/og.png'] = () => jpeg(1200, 630, 350 * 1024); }, 'look-only', 'is 350 KB; the target'],

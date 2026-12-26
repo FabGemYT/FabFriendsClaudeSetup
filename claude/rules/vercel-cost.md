@@ -232,6 +232,16 @@ There were two causes, and the order of the sections below is the order to check
   requests and transfer. The lowest tier comes with Pro (1M requests, 1 TB), and paid tiers
   start at $20 a month for 10M requests. It does not cover origin transfer or ISR reads and
   writes. A money setting, so the owner's: mention it once. (vercel.com/docs/pricing/flat-rate-cdn)
+  - *Measured on the owner's bill, 26 Dec 2026: not worth switching on.* The tiers are $20 for 10M
+    requests, $100 for 50M and $300 for 150M a month. The team ran about 41.5M requests a
+    month (9.7M in the week to 25 Dec), which cost about $75 to $100 on demand against $100
+    for the matching tier. Past 50M the next tier is $300, where on demand would be about $120
+    to $140. And it covers little of a bad month: 14% of November's bill and 23% of
+    December's, because the scraper months were origin transfer, cache writes and compute.
+    What it buys is a fixed price for requests in a spike, nothing more. The owner agreed that day to
+    leave it off.
+  - The whole bill that week ran at about $18.60 a day. Re-measure with `bin/vercel-bill.mjs`
+    before quoting any of this.
 
 ## 6. The watchdog: the next scraper is caught within hours
 

@@ -1,5 +1,5 @@
 ---
-description: Translated products, mined from the PR history in December 2026. A translator that rewrites committed files, pages that fall back to English, visitors who read through their browser's own translation, numbers and names that must survive a translation, text matching that breaks outside English, how a user's language is decided, right-to-left pages and locale links. Loads when locale, message or translation files are touched; read it before planning any multilingual feature. The cost side of translated pages is in rules/vercel-cost.md.
+description: Translated products, mined from the PR history in December 2026. A translator that rewrites committed files, pages that fall back to English, visitors who read through their browser's own translation, numbers and names that must survive a translation, text matching that breaks outside English, how a site decides its language (one standard for every site, one store-only exception), how a user's language is decided, right-to-left pages and locale links. Loads when locale, message or translation files are touched; read it before planning any multilingual feature. The cost side of translated pages is in rules/vercel-cost.md.
 paths:
   - "**/i18n/**"
   - "**/locales/**"
@@ -64,8 +64,10 @@ placeholders, and read new lines in each language before shipping.
 English site through Chrome's translation hit the error page at Add to Cart every time, and
 nobody knew. Page translation also rewrote 18 of 142 prices (an online store #124, #125, #126).
 Install a translation-resilience layer before hydration, mark every price `translate="no"`,
-make the error page report what it caught, and test checkout under a real translator. Where the
-visitor's language is known, land them on it, so the browser has nothing to translate.
+make the error page report what it caught, and test checkout under a real translator. The store
+then went one step further and lands outside arrivals in their phone's language, so the browser
+has nothing to translate. That step is an exception with conditions, not the default: see "How a
+site decides its language" below.
 
 **8. A user's language comes from their own typed words.** Emails were nearly sent in English
 to players who play in French and Traditional Chinese. Canned lines stored in the same column
@@ -86,6 +88,51 @@ other language pages led back to English for a day: the locale-aware link was bu
 files stayed on the plain one (an online store #93, #99, #100). Replace every link import in the
 routing PR, and add a render check that fails when a localized page links to an unprefixed
 page that has a localized version.
+
+## How a site decides its language
+
+The three translated products were built months apart and looked different. They are one
+system, checked on the live sites on 26 December 2026. Use it for every new site.
+
+**The base, on every site.**
+- Each language has its own address (`/de/pricing`). English keeps the addresses it always had.
+- The address decides the language. Nobody is sent anywhere by country, ever. A price may
+  follow the country; the language never does.
+- Every version lists every version and a default, in both directions (`rules/site-basics.md`,
+  item 11, and the command checks it).
+- A one-line bar offers the reader's language, written in that language, and a switch is always
+  in reach. A choice is remembered and beats everything else.
+- A screen with one address for everyone (the game, the app shell, checkout, the account) takes
+  its words from the remembered choice, then from the device's language. Its address does not
+  change.
+- A native app opens in the phone's language the first time. It has no address bar to choose
+  from.
+- A crawler gets the page its address names. Google's crawler sends no language header, so this
+  holds without keeping a list of crawlers.
+
+a live web game is the plain form of this. a live mobile app is the same with no server code.
+
+**The one exception: a store whose customers were reading it through their browser's
+translator.** an online store lands a visitor who arrives from outside in their phone's language, by a
+temporary redirect. The owner decided it on 22 October 2026, the day after page translation
+crashed the cart and rewrote prices (rule 7). It is narrow on purpose:
+- only a real browser opening a page from outside the site: typed, a bookmark, another app or
+  another site. A click inside the site never changes the language;
+- by the phone's language, never by country;
+- a language the visitor chose wins over the phone's, for a year;
+- only pages that exist in every language, and never a crawler or a link-preview fetch;
+- temporary and never cached, so one visitor's answer is never served to the next.
+
+Google's general advice is against language redirects, because people and crawlers might then
+not reach every version. Here they do, and the numbers held. Two months in, translated pages
+took more search clicks than English ones, and the top search page was a Korean product page
+(Search Console, the four weeks to 24 December 2026). Ten kinds of visitor were replayed
+against the live site that day, and all ten got the page this section says they get.
+
+**Do not remove the store's redirect, and do not add one to another site, without numbers from
+that site and the owner's yes.** What it costs is real: an address typed by hand in another
+language bounces back to the phone's language until the visitor uses the switch.
+(developers.google.com/search/docs/specialty/international/managing-multi-regional-sites)
 
 ## The code
 

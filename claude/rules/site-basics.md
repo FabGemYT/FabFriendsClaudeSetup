@@ -1,5 +1,5 @@
 ---
-description: The small things every site ships with on day one (tab icon, iPhone icon, a share image on every page, real titles, a 404 that answers 404, robots and sitemap, no starter leftovers, brand on the sign-in, payment and email screens) and the one command that checks a live or preview link for them. Loads when a layout, page, icon, share-image, manifest, robots, sitemap, not-found or email template file is touched; read it before planning a new site or a new kind of page.
+description: The small things every site ships with on day one (tab icon, iPhone icon, a share image on every page, real titles, a 404 that answers 404, robots and sitemap, no starter leftovers, language links that point both ways, brand on the sign-in, payment and email screens) and the one command that checks a live or preview link for them. Loads when a layout, page, icon, share-image, manifest, robots, sitemap, not-found or email template file is touched; read it before planning a new site or a new kind of page.
 paths:
   - "**/app/layout.*"
   - "**/app/**/layout.*"
@@ -78,6 +78,17 @@ with no share image. A list did not stop that. A command that fails does.
    The command cannot see these. Open each one once and look.
 
 10. **The organisation and its logo in the home page's structured data.** A note, not a failure.
+
+11. **On a site in more than one language, the language links point both ways.** Every version
+    lists every version, itself included, and a default (`x-default`). Google ignores a
+    language link that the other page does not return. Found by hand on 26 December 2026:
+    every translated home page of a live mobile app named the English one, and the English one named
+    none of them. Its body is a client component, which cannot export metadata, so it only had
+    what the root layout gives every route. The fix was a small server page that sets the
+    language links alone and inherits the rest. For each page it checks, the command opens the
+    default version and one other and expects this page listed there. How a site picks its
+    language at all is in `rules/translations.md`, "How a site decides its language".
+    (developers.google.com/search/docs/specialty/international/localized-versions)
 
 For a store app the same list reads: the full icon set, the splash screen and the store
 screenshots (`kickoff`, `launch-auditor`, the `store-screenshots` skill).

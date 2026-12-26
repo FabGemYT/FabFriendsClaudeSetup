@@ -63,6 +63,7 @@ export function readHead(html) {
     icons: rel(/^(shortcut )?icon$/i).map(t => ({ href: decode(attr(t, 'href')), sizes: attr(t, 'sizes'), type: attr(t, 'type').toLowerCase() })),
     apple: decode(attr(rel(/^apple-touch-icon/i)[0] || '', 'href')),
     manifest: decode(attr(rel(/^manifest$/i)[0] || '', 'href')),
+    langs: rel(/^alternate$/i).filter(t => attr(t, 'hreflang')).map(t => ({ lang: attr(t, 'hreflang').toLowerCase(), href: decode(attr(t, 'href')) })),
     orgLogo: /"@type"\s*:\s*"Organization"[\s\S]{0,800}?"logo"/i.test(html) || /"logo"[\s\S]{0,800}?"@type"\s*:\s*"Organization"/i.test(html),
     headBytes: headEnd < 0 ? 0 : Buffer.byteLength(html.slice(0, headEnd)),
   };
@@ -188,6 +189,32 @@ export async function checkSite(target, opts = {}) {
   }
   res.notes.push(`${paths.length + 1} pages in the sitemap`);
 
+  // ---- language links (hreflang) must point both ways ----
+  // Google ignores a language link that the other page does not return. Found by hand on
+  // 26 Dec 2026: every translated home page of one product named the English one, and the
+  // English one named none of them. For each checked page that lists other languages, the
+  // default version and one other are opened and must list this page back.
+  const heads = new Map([['/', Promise.resolve(h)]]);
+  const pathOf = u => { try { const x = new URL(here(u)); return x.host === base.host ? (x.pathname.replace(/\/+$/, '') || '/') + x.search : ''; } catch { return ''; } };
+  const headOf = p => { if (!heads.has(p)) heads.set(p, get(new URL(p, base).href).then(r => (r.ok ? readHead(r.text) : null))); return heads.get(p); };
+  const oneWay = [];
+  const checkLanguageLinks = async (path, hh) => {
+    if (!hh.langs.length) return;
+    const self = pathOf(new URL(path, base).href);
+    const others = hh.langs.map(l => ({ lang: l.lang, path: pathOf(l.href) })).filter(l => l.path);
+    if (!others.length) return;   // every version lives on another domain: not checked here
+    if (!others.some(l => l.path === self)) look(`the language links on ${path} do not include the page itself`);
+    if (!hh.langs.some(l => l.lang === 'x-default')) look(`no default language link (x-default) on ${path}`);
+    const def = others.find(l => l.lang === 'x-default' && l.path !== self);
+    const other = others.find(l => l.lang !== 'x-default' && l.path !== self && (!def || l.path !== def.path));
+    for (const t of [def, other]) {
+      if (!t) continue;
+      const th = await headOf(t.path);
+      if (!th) continue;   // a page that does not load is reported where it is checked
+      if (!th.langs.some(l => pathOf(l.href) === self)) oneWay.push(`${path} names ${t.path} as its ${t.lang === 'x-default' ? 'default' : t.lang} version, but ${t.path} does not link back`);
+    }
+  };
+
   // ---- every chosen page ----
   const images = new Map();
   const shareImage = src => { const u = here(src); if (!images.has(u)) images.set(u, get(u, true).then(r => ({ status: r.status, type: r.type.split(';')[0], kb: Math.round(r.buf.length / 1024), ...imageInfo(r.buf) }))); return images.get(u); };
@@ -202,6 +229,7 @@ export async function checkSite(target, opts = {}) {
     if (!hh.ogUrl) look(`no share address tag (og:url) on ${path}; WhatsApp asks for one`);
     if (hh.twCard !== 'summary_large_image') look(`no large-card tag for X on ${path}`);
     if (path !== '/' && hh.title && hh.title === h.title) look(`${path} has the same title as the home page`);
+    await checkLanguageLinks(path, hh);
     if (!hh.ogImage) { miss(`no share image on ${path}`); return; }
     const s = await shareImage(hh.ogImage);
     if (s.status !== 200) { miss(`the share image on ${path} does not load (${s.status || 'no answer'})`); return; }
@@ -217,6 +245,9 @@ export async function checkSite(target, opts = {}) {
   };
   await checkPage('/', h, home);
   await pool(chosen, 6, p => checkPage(p));
+  const pairs = [...new Set(oneWay)].sort();
+  for (const p of pairs.slice(0, 5)) miss(`${p}; Google ignores language links that are not returned`);
+  if (pairs.length > 5) miss(`${pairs.length - 5} more language links are not returned`);
   return res;
 }
 

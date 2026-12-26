@@ -90,8 +90,21 @@ a digital store #13.
 - Landing visitors on their phone's language while never redirecting crawlers (an online store #126).
 
 
-*Docs check, 26 Dec 2026.* Google's advice is stricter than the last line above: do not redirect
-people by language either. Offer a link to the other language, keep every language on its own
-address with hreflang, and never make the behaviour depend on spotting a crawler (Googlebot crawls
-from the US and sends no language header).
+*Docs check, 26 Dec 2026, corrected the same day.* The last line above is the store's own
+exception, not a rule for every site. Google's general advice is against redirecting people by
+language, and the default on every other site is no redirect: each language on its own address
+with language links both ways, a bar that offers the reader's language, and a switch. The first
+version of this note told the reader to drop the store's redirect as well. That was wrong: the
+owner chose it on 22 October 2026 for a measured reason, it answers Google's stated worry
+(people and crawlers still reach every version), and two months later translated pages took more
+search clicks than English ones. The standard, the exception and its conditions are in
+`rules/translations.md`, "How a site decides its language". Googlebot crawls mostly from the US
+and sends no language header.
+(developers.google.com/search/docs/specialty/international/managing-multi-regional-sites)
+
+*Measured, 26 Dec 2026.* Language links are ignored unless both pages point at each other. One
+product's English home page listed none while every translated home page named it, so the home
+page's links did nothing. `bin/site-basics.mjs` now checks this on every run
+(`rules/site-basics.md`, item 11).
+(developers.google.com/search/docs/specialty/international/localized-versions)
 (developers.google.com/search/docs/specialty/international/managing-multi-regional-sites)

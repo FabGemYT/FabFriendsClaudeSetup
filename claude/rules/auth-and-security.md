@@ -87,6 +87,19 @@ stays at 2 an hour until `rate_limit_email_sent` is set. The gap between two ema
 person is 60 seconds by default. Read the live value back either way.
 (supabase.com/docs/guides/auth/auth-smtp, supabase.com/docs/guides/auth/rate-limits)
 
+*Measured, 26 Dec 2026, on a live web game.* Read the message before changing a number. Supabase uses
+one error name, `over_email_send_rate_limit`, for two different limits: the project's hourly cap,
+and the wait between two emails to the same person ("you can only request this after N seconds",
+`smtp_max_frequency`). Raising the cap does nothing for the wait. All 29 refused emails in two
+days were the wait, from people tapping again on a screen that left the button live; the busiest
+hour had sent half the cap. The first diagnosis blamed the cap, and was wrong. A third limit sat
+beside them unnoticed: guest accounts made on the server are counted per server address, 30 an
+hour, so in busy hours new players were refused (8 one day, 43 the next) and sent to the login
+page. Supabase's own fix is to forward the visitor's address (`Sb-Forwarded-For`, which needs a
+secret key and the setting switched on); raising `rate_limit_anonymous_users` is the stopgap. To
+see which limit fired, group the auth log by path, status, error code and message, a day at a time.
+(supabase.com/docs/guides/auth/rate-limits, supabase.com/docs/guides/auth/rate-limits/ip-forwarding)
+
 **8. A honeypot field has a name no browser autofills, and a suspected bot is stored, not
 dropped.** A form took 405 visits in 36 hours and recorded one application, the owner's own
 test: Chrome filled the hidden `company` field, the server took real people for bots, and it

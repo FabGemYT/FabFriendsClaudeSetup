@@ -19,6 +19,7 @@ py -3 hooks/tests/test-branch-aware-push.py      # bare-push behaviour on/off ma
 py -3 hooks/tests/test-interpreter-passthrough.py # nested-command detection
 py -3 hooks/tests/test-sweep-leftovers.py        # leftover-process sweep + idle sleep, on real processes (~30 s)
 py -3 hooks/tests/test-sync-harness.py           # session-start harness sync, on scratch repos (~20 s)
+py -3 hooks/tests/test-session-notes.py          # session-start notes: after a compaction, and a hook the harness does not own (~5 s)
 ```
 
 Exit code 0 means clean. `test-command-guards.py` prints a per-case table plus a

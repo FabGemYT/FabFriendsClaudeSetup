@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# SessionStart hook, source=="compact" only: remind Claude that path-scoped
-# rules don't reliably survive compaction. Silent no-op on every other
-# SessionStart source (startup/resume/clear/fork). Always exits 0.
+# SessionStart hook, two notes for Claude (reinject-on-compact.py has the detail):
+#   - after a compaction, that path-scoped rules don't reliably survive it;
+#   - on every start, any hook in settings.json that this harness does not own
+#     (another app's program running in every session, as on 2026-12-26).
+# Silent when there is nothing to say. Always exits 0.
 INPUT=$(cat)
 DIR="$(dirname "${BASH_SOURCE[0]}")"
 RESOLVER="$DIR/_resolve-python.sh"
