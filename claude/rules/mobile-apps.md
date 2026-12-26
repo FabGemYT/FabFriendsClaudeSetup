@@ -25,6 +25,11 @@ deleted them (a live web game #142, #148, #149, #150, #151, #227). Add static ch
 entitlements, manifest permissions and per-platform push routing, take the build number from
 the store instead of incrementing by hand, and unzip the built file to confirm what is in it.
 
+*Docs check, 26 Dec 2026.* The export-compliance wait has a documented switch:
+`ITSAppUsesNonExemptEncryption` in Info.plist answers the question for every upload, so a build
+never sits hidden for it. Add it to the static plist checks.
+(developer.apple.com/documentation/bundleresources/information-property-list/itsappusesnonexemptencryption)
+
 **2. Store purchases have their own truth, and it lives in the store.** The paywall showed
 hard-coded US prices in every storefront. An empty product list told a buyer the purchase had
 failed. Restore said "Restored" while the server kept the account on the free plan. Play
@@ -34,11 +39,24 @@ never looked at Apple, and delete-account told iPhone subscribers their billing 
 from the server what the account owns after a restore, key products by each store's own ids,
 and include store accounts in reconciliation and in the account-deletion copy.
 
+*Docs check, 26 Dec 2026.* RevenueCat's webhook `product_id` carries the base-plan suffix for Google
+Play, while each event also lists `entitlement_ids`. Granting on the entitlement avoids matching
+product ids at all. RevenueCat's default restore also moves a purchase away from another signed-in
+account, so on a TRANSFER event revoke on `transferred_from` and grant on `transferred_to`.
+(revenuecat.com/docs/integrations/webhooks/event-types-and-fields,
+revenuecat.com/docs/projects/restore-behavior)
+
 **3. Set up the purchases SDK on every path that asks it for products, and ask for one-time
 products by name on Android.** A lifetime product was missing on Android for months because the
 plugin asks for subscriptions by default. An offer stayed hidden because only the pricing page
 configured the SDK (a live web game #406, #508). Call an init that is safe to repeat, as the signed-in
 user, before any product query, and query non-subscription products with their own type.
+
+*Docs check, 26 Dec 2026.* RevenueCat's offerings and packages return subscriptions and one-time
+products alike, so asking by product type is only needed when products are fetched directly. Its own
+pattern is to configure the SDK once at launch and call `logIn` when the user is known.
+(revenuecat.com/docs/platform-resources/non-subscriptions,
+revenuecat.com/docs/customers/identifying-customers)
 
 **4. Play signs with more than one key, and Google sign-in needs every one of them.** Sign-in
 failed with "Account reauth failed" because Play signs with three keys, and the one used on
@@ -70,12 +88,23 @@ equal to the shell's, and list every pending native change for the next release.
 also runs the oldest engine you support: iOS 15 to 16.3 cannot parse a regex lookbehind
 (a live mobile app #108).
 
+*Docs check, 26 Dec 2026.* Capacitor's own configuration page says the setting that loads an outside
+address (`server.url`) is meant for live reload and not for production. The setup works, but its
+breakages are ours to own. Apple's rule against an app that is only a repackaged website (guideline
+4.2) is one more reason each native feature in the shell earns its place.
+(capacitorjs.com/docs/config)
+
 **8. Email sign-in inside a store app needs a code, not only a link.** A sign-in link opened
 the Android app on its home page, and on iPhone it signed in Safari instead of the app, so
 email sign-in never worked in either app for two months: of 113 people who asked for a link, 29
 never got in and 12 more gave up and used Google (a live mobile app #59, #107). Send a six-digit code
 in the same email, stored as a keyed hash, single use and rate-limited, and test sign-in inside
 both apps before launch.
+
+*Docs check, 26 Dec 2026.* On Supabase Auth the code is built in. Put `{{ .Token }}` in the Magic
+link and Confirm sign up templates and verify it with `verifyOtp` and the `email` type. Supabase
+then handles expiry, single use and the per-address cooldown. A keyed hash of our own is only for
+sign-in that does not run on Supabase. (supabase.com/docs/guides/auth/auth-email-passwordless)
 
 **9. Never await a Capacitor plugin object.** An iPhone paywall showed no prices from its first
 build, and six PRs changed the store setup, the native build, the import style and the bundler

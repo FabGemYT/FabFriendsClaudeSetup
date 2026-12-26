@@ -24,6 +24,36 @@ STATE = os.path.join(HOME, ".claude", "state", "harness-review.json")
 ANSWERS = os.path.join(HOME, ".claude", "state", "elicitation-answers.log")
 
 DENIAL_RE = re.compile(r"denied by the Claude Code auto mode classifier\. Reason: (\[[^\]]*\])")
+# Rule-following counts (added 2026-12-26). Three rules that sit deep in CLAUDE.md and leave a
+# countable trace in what was run. If these slip, the file has grown past what gets followed.
+RM_RE = re.compile(r"(?:^|[\s;&|(])rm\s+((?:-[A-Za-z]+\s+)*)([^\s;&|]+)")
+LIGHT_HELPERS = {"web-fetch", "claude-code-guide", "Explore", "statusline-setup"}
+
+
+def rule_following(line, r, per_reply):
+    """Count, from one assistant line: PRs opened with --base main, the shape of deletes, and
+    heavy helpers launched in the same reply. Only Claude models are read."""
+    try:
+        msg = json.loads(line)["message"]
+    except Exception:
+        return
+    if not str(msg.get("model") or "").startswith("claude-"):
+        return
+    for b in msg.get("content") or []:
+        if not isinstance(b, dict) or b.get("type") != "tool_use":
+            continue
+        name, inp = b.get("name"), b.get("input") or {}
+        if name == "Bash":
+            cmd = str(inp.get("command") or "")
+            if "gh pr create" in cmd:
+                r["pr_base_yes" if re.search(r"--base[ =]main\b", cmd) else "pr_base_no"] += 1
+            for m in RM_RE.finditer(cmd):
+                target = m.group(2)
+                alone = cmd.strip().startswith("rm ") and not re.search(r"&&|;|\||\n", cmd.strip())
+                loose = "$" in target or "*" in target or "?" in target or "<<" in cmd
+                r["rm_own" if alone and not loose else "rm_banned" if loose else "rm_joined"] += 1
+        elif name in ("Agent", "Task") and str(inp.get("subagent_type") or "general-purpose") not in LIGHT_HELPERS:
+            per_reply[msg.get("id")] += 1
 TS_RE = re.compile(r'"timestamp":"(\d{4}-\d\d-\d\d)T(\d\d:\d\d)')
 VER_RE = re.compile(r'"version":"(\d+\.\d+\.\d+)"')
 
@@ -50,6 +80,7 @@ def scan(path, since):
     denials = collections.Counter()
     versions = collections.Counter()
     max_ctx = 0
+    per_reply = collections.Counter()
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             m = TS_RE.search(line)
@@ -68,6 +99,9 @@ def scan(path, since):
             d = DENIAL_RE.search(line)
             if d:
                 denials[d.group(1)] += 1
+            if '"type":"assistant"' in line and '"tool_use"' in line and (
+                    "gh pr create" in line or "rm " in line or '"name":"Agent"' in line or '"name":"Task"' in line):
+                rule_following(line, r, per_reply)
             if '"type":"assistant"' in line and '"usage"' in line:
                 try:
                     u = json.loads(line)["message"]["usage"]
@@ -79,6 +113,7 @@ def scan(path, since):
                     max_ctx = max(max_ctx, ctx)
                 except Exception:
                     pass
+    r["fanout_replies"] = sum(1 for n in per_reply.values() if n >= 2)
     return r, denials, versions, max_ctx
 
 
@@ -122,6 +157,13 @@ def main():
         total["usage_limit_stops"], total["compactions"], total["classifier_no_verdict"]))
     print("classifier denials: %s" % (dict(denials) or "none"))
     print("builds seen: %s" % dict(versions.most_common(5)))
+    prs, rms = total["pr_base_yes"] + total["pr_base_no"], total["rm_own"] + total["rm_joined"] + total["rm_banned"]
+    print("\nrule-following (three rules deep in CLAUDE.md, counted from what was run):")
+    print("  PRs opened with --base main: %d of %d" % (total["pr_base_yes"], prs))
+    print("  deletes: %d in a short command of their own, %d joined to other commands, %d in the banned shape (variable, glob or heredoc)%s" % (
+        total["rm_own"], total["rm_joined"], total["rm_banned"],
+        " = %d%%" % round(100 * total["rm_banned"] / rms) if rms else ""))
+    print("  replies that launched two or more heavy helpers at once: %d" % total["fanout_replies"])
 
     n_answers = 0
     try:

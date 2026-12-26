@@ -393,16 +393,35 @@ The one project type where an MCP is essential. Roblox Studio is a closed applic
 so the Studio MCP is the only programmatic bridge an AI assistant has into the place.
 
 **Roblox Studio:** install from create.roblox.com and sign in (human download and
-login). Not installed on this machine as of 2026-12-24.
+login). Installed and signed in on this machine since 2026-12-26.
+
+**Check the Claude Code settings after installing or updating Studio.** On 2026-12-26 Studio's
+setup rewrote `~/.claude/settings.json` (the whole file, reformatted) and added four hooks that
+run `%LOCALAPPDATA%\Roblox\StudioMCPHook.bat roblox-data-access claude_code ...`: on
+`UserPromptSubmit` and `Stop` with no matcher, so on every prompt and at the end of every turn in
+every project, and on `PostToolUse` and `PostToolUseFailure` for `mcp__Roblox_Studio__.*`. It
+wrote the same hooks into `~/.codex/hooks.json` and `~/.cursor/hooks.json`. They belong to
+Studio's "Data access" setting ("provide Roblox with access to prompt information"), stored as
+`mcp-prompt-sharing` in `%LOCALAPPDATA%\Roblox\AssistantSettings\<user id>.json`. Roblox's docs
+did not describe it on that date. Prompts can carry pasted keys, so switch Data access off
+before anything else, then run `git -C ~/.claude status`: a rewritten settings.json also stops
+`sync-harness.sh`, so harness updates no longer reach the laptop.
 
 **Studio MCP: built into Studio.** Checked 2026-12-24 against
 create.roblox.com/docs/studio/mcp (updated 2026-12-18). Nothing to install on the Studio side.
-- In Studio: Assistant, the "..." menu, Manage MCP Servers, turn on "Enable Studio as MCP
-  server". Then Assistant Settings, MCP Servers, Quick connect, turn on Claude Code. Restart
-  Claude Code. A green indicator under the switch means it is connected.
-- If Quick connect does not list Claude Code, the manual form on Windows is command `cmd.exe`
-  with args `/c %LOCALAPPDATA%\Roblox\mcp.bat`. Project-scope it (the game repo's `.mcp.json`),
-  never global: it adds about 30 tools.
+- Where the switch is, in the build installed on 2026-12-26: Studio's start screen, **Background
+  agents** in the left bar. That page has "Enable Studio as MCP server", the Data access
+  setting above, and a Quick connect list (Claude Code CLI, ChatGPT, Cursor, Visual Studio
+  Code). Roblox's docs still describe the older path (Assistant, the "..." menu, Manage MCP
+  Servers).
+- For Claude Code, Quick connect shows a command to run in the game's own folder:
+  `claude mcp add --transport stdio Roblox_Studio -- "cmd.exe" "/c" "cd /d %LOCALAPPDATA%\Roblox && .\mcp.bat"`.
+  Run it there, in the project (never `--scope user`): it adds about 30 tools. The tools are
+  then named `mcp__Roblox_Studio__*`.
+- Proven on this machine on 2026-12-26 with Studio closed: the bridge starts and answers as
+  `RobloxStudio` (protocol 2025-06-18), `list_roblox_studios` returns an empty list, and it
+  lists no other tools until a place is open in Studio. Its own instructions say to call
+  `list_roblox_skills` and `get_roblox_skill` before any Roblox task.
 - What it gives: read and edit scripts (`script_read`, `multi_edit`, `script_grep`), run Luau in
   the edit, client or server data model (`execute_luau`), start and stop a playtest, read the
   output log, take screenshots, move a character and send keys and mouse, inspect the game
@@ -611,19 +630,31 @@ in `supabase/config.toml` plus `supabase config push --project-ref X --yes` (not
 `config pull`, so dashboard edits drift silently, and `additional_client_ids` is not a documented
 config.toml key, so set that one via the API).
 
-**Vercel env vars: use the REST API, not `vercel env add`.** Two upstream bugs are still open
-(2026-08-01): #16160 (`--value` with `--sensitive` exits 0 and saves an EMPTY string) and #15763
-(`preview` hangs on a git-branch prompt even with `--yes --force`).
+**Vercel env vars: use the REST API, not `vercel env add`.** Of the two upstream bugs behind
+this, #16160 (`--value` with `--sensitive` exits 0 and saves an EMPTY string) was still open on
+2026-12-26, and #15763 (`preview` hangs on a git-branch prompt) was closed on 2026-10-29.
 ```bash
-curl -X POST "https://api.vercel.com/v10/projects/$PROJ/env?upsert=true" \
-  -H "Authorization: Bearer $VERCEL_TOKEN" -H "Content-Type: application/json" \
-  -d '{"key":"KEY","value":"'"$VALUE"'","type":"encrypted","target":["production"]}'
+# VALUE is read from its file first, never typed. node builds the JSON, so quotes, backslashes,
+# dollar signs and newlines in the value are safe and no temporary file is needed.
+# PROJ and TEAM are projectId and orgId in .vercel/project.json (written by `vercel link`).
+export VALUE="$(grep -E '^KEY=' .env.local | head -1 | cut -d= -f2-)"
+node -e 'process.stdout.write(JSON.stringify({key:process.argv[1],value:process.env.VALUE,type:"encrypted",target:process.argv.slice(2)}))' KEY production preview \
+  | curl -sS -X POST "https://api.vercel.com/v10/projects/$PROJ/env?upsert=true&teamId=$TEAM" \
+      -H "Authorization: Bearer $VERCEL_TOKEN" -H "Content-Type: application/json" --data-binary @-
 ```
+Tested end to end on 2026-12-26 on a preview target: the same value read back
+(`GET /v1/projects/$PROJ/env/<id>`), a second write replaced the first, and
+`DELETE /v9/projects/$PROJ/env/<id>` removed it. On Windows, read an API answer in Python with
+`sys.stdin.buffer.read().decode('utf-8')`: plain `sys.stdin` decodes as cp1252 and turns a
+non-ASCII letter into two wrong ones, which looks like a corrupted value and is not.
+
 `NEXT_PUBLIC_*` is inlined at build time, so any env change needs a NEW BUILD to take effect;
-promote and rollback re-alias existing builds and will never pick it up. That rebuild is a
-production change, so it is the user's button: prepare everything, then hand them the one-click
-Redeploy link. (The prod-deploy guard covers the REST API too since 2026-08-01, so a curl to
-`api.vercel.com/.../promote/` or a `target:"production"` deployment is blocked exactly like the CLI.)
+promote and rollback re-alias existing builds and will never pick it up. That rebuild is the
+assistant's job, not a button: `vercel redeploy <deployment-url-or-id> --target=production`
+rebuilds the same commit and ships no new code, so it is not the merge gate (CLAUDE.md,
+FOUNDATION). Then check that the value is live. (The prod-deploy guard covers the REST API too
+since 2026-08-01, so a curl to `api.vercel.com/.../promote/` or a `target:"production"`
+deployment is blocked exactly like the CLI.)
 
 **Supabase Edge Function secrets:**
 ```bash
@@ -1685,6 +1716,19 @@ throwaway script written inline (`cat > x <<'EOF' ...`, with `${...}` inside) an
 `rm -f` of it in the same command. Decision (The owner's yes, 12 Dec): no setting is turned off; the
 CLAUDE.md rule "Scratch scripts and deletes" removes the pattern instead (Write tool, a plain run,
 delete by exact name in its own command).
+
+**2026-12-26 -- the tamper guard read a sed script as a file.** On 24 December a command that
+edited the session's own memory index (`cd ~/.claude/projects/<p>/memory && sed -i
+'s|^- \[title\].*|...|' MEMORY.md`) was refused as a write to the guard layer. Cause: every
+non-flag argument of `sed -i` was judged as a path, the script's `[` and `*` read as a glob, and
+a glob inside `~/.claude` counts as tampering. The substring-not-operation defect once more. Fix
+(The owner's yes to the plan, 26 Dec): for `sed` and `perl` the inline script is dropped before the paths
+are judged; everything else is judged as before, and an unusual form errs towards blocking.
+Pinned by 9 new block cases (a glob-filled script followed by a guard file, two `-e` scripts,
+`-f`, `--expression=`, a `cd` into `~/.claude`, a real glob target, the BSD empty-suffix form,
+two perl forms) and 3 new allow cases in `test-guard-tamper.py`, 86 of 86. The three allow cases
+fail on the old guard, so they are real. The other ten suites pass unchanged (routine work 71 of
+71, MCP coverage 43 of 43).
 
 ## Auto mode, and what actually causes friction (measured 2026-08-16)
 

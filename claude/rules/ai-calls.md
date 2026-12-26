@@ -29,11 +29,21 @@ empty and would have passed everything (#103, #115, #138, #184). Send
 judge, summarise), and throw on empty content instead of falling back to a default. It came back
 in five more PRs (#369, #379, #417, #421, #423), so check it on every new call.
 
+*Docs check, 26 Dec 2026.* Not every model can have reasoning switched off. OpenRouter's model list
+marks those with `reasoning.mandatory: true`, and such a model rejects the off switch. Check that
+flag first; for those models send the lowest effort it lists and a `max_tokens` with room above it.
+(openrouter.ai/docs/guides/best-practices/reasoning-tokens)
+
 **2. A cut-off answer is a failed call.** 12.3% of memory extractions and 13.2% of research
 calls were cut mid-JSON, and the retry asked for less room than the call it rescued (#50, #97,
 #162, #170, #202, #232). Treat finish_reason "length" as a failure whatever the content, log it,
 and retry only with a larger budget. Size caps from the longest real answer: output is billed on
 what is written, not on the cap.
+
+*Docs check, 26 Dec 2026.* Billing follows what is written, but OpenRouter holds the estimated cost
+of the whole cap against the balance while a call runs. An oversized `max_tokens` can therefore be
+refused with a 402 when credit is low, even though the answer would have been short.
+(openrouter.ai/docs/api_reference/limits)
 
 **3. One tolerant JSON parser, and check the shape against the code that applies it.**
 `response_format` is not honoured by every provider behind OpenRouter: answers came wrapped in
@@ -45,6 +55,12 @@ trap for long prose: a plain quote mark made the model wrap up, so about 1 in 70
 stopped mid-sentence with no error, and a test cut 2 of 60 quote-heavy answers with strict mode
 and 0 of 30 without (a live mobile app #74, #140). Leave strict mode off for long text inside JSON and
 let the tolerant parser salvage a cut reply.
+
+*Docs check, 26 Dec 2026.* OpenRouter has two switches for the first half of this.
+`provider.require_parameters: true` keeps a call away from providers that would ignore a parameter
+such as `response_format`, and the Response Healing plugin repairs broken JSON on its side. Keep our
+own check of the shape. (openrouter.ai/docs/guides/routing/provider-selection,
+openrouter.ai/docs/guides/features/plugins/response-healing)
 
 **4. A refusal or "unknown" answer is checked before any default is filled in.** The world
 builder returned `{"refused": true}` as instructed, nothing read the flag, and default-filling
@@ -72,6 +88,11 @@ effort setting, thought for 97 to 106 seconds and usually returned nothing, and 
 host was rate-limited the median answer went from 28 to 71 seconds (a live mobile app #97, #105, #109,
 #114). Send the thinking setting on every request, helper calls included.
 
+*Docs check, 26 Dec 2026.* OpenRouter's model list gives each model's `reasoning` block: whether
+thinking is on by default, the efforts it accepts, and whether it can be switched off. Read it and
+send a value that model accepts. Defaults change between model generations.
+(openrouter.ai/docs/guides/best-practices/reasoning-tokens)
+
 **7. Judge a switch on long sessions and on signs of people fighting the output.** A model
 check-up replayed single replies and passed. After the switch the undo rate went from 4.7% to
 8.4% and unasked events from 44% to 72%, and nothing noticed for two weeks, because every
@@ -91,6 +112,14 @@ request error, and abort the first attempt on a wall clock that leaves the fallb
 Seen again (a live mobile app #97, #105, #109): there the first attempt is pinned with
 `allow_fallbacks: false` and the retry goes to a second host that was measured, with the failing
 host excluded, because an unpinned retry can land on a host with other defaults.
+
+*Docs check, 26 Dec 2026.* OpenRouter's `models` list moves to the next model by itself when a
+provider is down, rate-limited or refuses on moderation. It does not cover a slow call, so the wall
+clock stays in our code. Its sticky routing, which keeps a prompt cache warm by returning to the
+same provider, is switched off whenever a provider order is set: one pinned provider keeps the cache
+by itself, a list of several does not promise it.
+(openrouter.ai/docs/guides/routing/model-fallbacks,
+openrouter.ai/docs/guides/best-practices/prompt-caching)
 
 **9. Size every deadline from the measured latency of the call it waits for.** A writer was
 given "3 seconds after the story ends"; a faster model shortened the story and 49% of its
@@ -120,6 +149,12 @@ stream's headers at once (a live mobile app #24, #109). Pass an `AbortSignal` on
 stream, stop on no bytes for a few seconds, on no answer text by a set time, and on the total
 budget, and test against a local server that stalls.
 
+*Docs check, 26 Dec 2026.* The Vercel AI SDK now has these timers built in: `timeout: { totalMs,
+stepMs, firstChunkMs, chunkMs }`, where the first-chunk timer waits for real content and ignores
+headers and empty chunks. New code on that SDK should use it instead of hand-built timers. The
+`openai` client still needs the `AbortSignal`. (github.com/vercel/ai,
+content/docs/03-ai-sdk-core/25-settings.mdx)
+
 **13. Save why every answer failed, and alert on the failure rate and on the backup's share.** 854
 answers failed in nine hours and nobody knew for a week. The cause was lost, because Vercel
 keeps detailed logs for about a day and the database saved no reason. Later a host stopped
@@ -139,6 +174,11 @@ and dropped pasted screenshots without a word, and a self-hosted server dropped 
 model guessed (the harness #45, #98). Before routing real work, send each model and host one
 test image and one PDF, and check that the answer quotes them.
 
+*Docs check, 26 Dec 2026.* Through OpenRouter, a PDF sent to a model that cannot read files is
+parsed by OpenRouter and passed on as text, and a scanned one may go through a paid OCR engine (the
+`file-parser` plugin chooses which). The silent drop is what happens on a self-hosted server or a
+direct provider call, so the test stays. (openrouter.ai/docs/guides/overview/multimodal/pdfs)
+
 ## Cost
 
 **16. The provider's number is the books.** Hand-kept price tables under-reported cost by 28%,
@@ -155,6 +195,11 @@ routed through an own provider key reported $0, so about $0.14 escaped a spend s
 #433, #510, #571). Sum `usage.cost` per call inside the script, and price own-key calls from
 tokens.
 
+*Docs check, 26 Dec 2026.* The usage block names an own-key call (`is_byok`) and has
+`cost_details.upstream_inference_cost`, documented as what the provider charged. Check it on one
+real own-key call before trusting it over a price worked out from tokens.
+(openrouter.ai/docs/cookbook/administration/usage-accounting)
+
 **18. Watch the price and the listing of every host in the fallback chain.** A host's 85%
 discount ended the night the product moved to it, which made a reply cost 6 times as much.
 Another host doubled its price and then left OpenRouter (#342, #430, #512, #514, #570). Read
@@ -166,6 +211,11 @@ anywhere, and a listed backup had stopped answering, so the order was a list of 
 #78, #90). Choose a host on `usage.cost` and speed from real calls, and keep a test that calls
 every configured provider name and fails when a made-up name still answers.
 
+*Docs check, 26 Dec 2026.* Two request settings do part of this. `provider.only` limits a call to
+the hosts named, so a wrong name fails and does not route anywhere. `provider.max_price` refuses any
+host priced above the figure given, so a price rise fails a call and does not bill it.
+(openrouter.ai/docs/guides/routing/provider-selection)
+
 **19. Lay prompts out for caching, and measure each section before cutting.** Per-turn blocks sat
 near the top of the prompt, so 14.3% of input was cached. A list moved into the user message
 broke caching and took a pass from 3 seconds to 12. One line assumed to cost 40 tokens cost
@@ -174,11 +224,21 @@ per-request parts last, cap lists in what is rendered, and measure each section'
 tokens before optimising. Caching also needs traffic inside the provider's window, about five
 minutes.
 
+*Docs check, 26 Dec 2026.* Five minutes is the default cache life on Anthropic models, and `"ttl":
+"1h"` on the cache marker extends it to an hour. OpenRouter's sticky routing lasts 60 minutes
+without traffic. Claude models cache nothing without a `cache_control` marker: one at the top level
+of the request lets OpenRouter place and move it, and explicit markers are limited to four.
+(openrouter.ai/docs/guides/best-practices/prompt-caching)
+
 **20. Do not pay for output nobody reads.** Every answer carried about 1,000 characters the app
 always replaced with its own checked text; leaving those fields empty cut output tokens by 25%
 and answered 2.5 seconds sooner (a live mobile app #216). A Stop button that only hid the text let the
 model write, and bill, to the end (a live mobile app #125). For each output field, find the code that
 reads it, and make Stop abort the provider call.
+
+*Docs check, 26 Dec 2026.* Aborting stops the provider's work and the billing only on a streamed
+call, and only at providers that support it. OpenRouter lists which do. A call that is not streamed
+is billed to the end. (openrouter.ai/docs/api_reference/streaming)
 
 **21. A spend cap never shuts the product for everyone.** A $250 monthly cap closed the whole site
 to every user and was removed (a live mobile app #13, #99). In a live product, cap each user and each

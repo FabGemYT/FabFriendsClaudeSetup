@@ -167,6 +167,7 @@ These ship-day items are easy to miss and embarrassing in public.
     --include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' .
   ```
   Flag any hit in code paths that reach production (rule of thumb: anything not under `__tests__/`, `*.test.*`, `*.spec.*`, or `scripts/`).
+- [ ] Run `node ~/.claude/bin/site-basics.mjs <production domain> --all` first and report its MISSING lines as they are. It checks the real pages for the next items (robots, sitemap, a share image on every page, the tab icon, the 404, titles). Then do by eye what it cannot see (`rules/site-basics.md`).
 - [ ] `robots.txt` present and correct (production: not `Disallow: /` unless intentional)
 - [ ] `sitemap.xml` present and current
 - [ ] OG image / Twitter card meta tags configured per route

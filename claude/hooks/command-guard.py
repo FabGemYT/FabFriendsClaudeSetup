@@ -1775,6 +1775,41 @@ def guard_backup_exposure(binary, args, cwd):
         _backup_git_push(args, cwd)
 
 
+def _without_inline_script(binary, args):
+    """sed/perl arguments with the inline script removed, so only files are judged.
+
+    sed: the value after -e/--expression/-f/--file, or, when none of those is
+    given, the first non-option argument. perl: the value after any -e/-E
+    cluster (-e, -pe, -ne). Everything else stays and is judged as a path, so
+    an unusual form errs towards blocking, never towards letting a write through."""
+    out, skip, had_script = [], False, False
+    for a in args:
+        if skip:
+            skip = False
+            had_script = True
+            continue
+        if binary == "sed":
+            if a in ("-e", "--expression", "-f", "--file"):
+                skip = True
+                continue
+            if a.startswith("--expression=") or a.startswith("--file="):
+                had_script = True
+                continue
+            if not a.startswith("--") and re.match(r"^-[A-Za-z]*[ef]$", a):
+                skip = True
+                continue
+        elif not a.startswith("--") and re.match(r"^-[A-Za-z0-9]*[eE]$", a):
+            skip = True
+            continue
+        out.append(a)
+    if binary == "sed" and not had_script:
+        for i, a in enumerate(out):
+            if not a.startswith("-") and a.strip("\"'") != "":
+                del out[i]
+                break
+    return out
+
+
 def guard_guard_tamper(binary, args, cwd):
     guard_catastrophic_delete(binary, args, cwd)
     guard_backup_exposure(binary, args, cwd)
@@ -1794,6 +1829,11 @@ def guard_guard_tamper(binary, args, cwd):
         if not any(a.startswith("--in-place")
                    or re.match(r"^-\w*i", a) for a in args):
             return
+        # The inline script is code, not a file. On 2026-12-24
+        # `sed -i 's|^- \[x\].*|y|' MEMORY.md`, run inside
+        # ~/.claude/projects/<p>/memory, was refused: the script's `[` and `*`
+        # read as a glob inside ~/.claude. Judge the files, never the script.
+        args = _without_inline_script(binary, args)
     elif binary == "git":
         sub, skip, repo = None, False, None
         prev = None

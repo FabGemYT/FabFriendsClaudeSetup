@@ -15,14 +15,23 @@ paths:
 are a live web game's unless another project is named.
 
 **1. Lock down privileges and prove both directions with the anon key.** Postgres grants new
-functions to PUBLIC by default, RLS checks rows and not columns, and a materialized view sits
-outside RLS. One RPC first failed under RLS, then had no EXECUTE grant so the free cap never
+functions to PUBLIC by default, RLS checks rows and not columns, and a view sits
+outside RLS unless it is created `with (security_invoker = true)` (a materialized view always
+does). One RPC first failed under RLS, then had no EXECUTE grant so the free cap never
 fired for anyone, then trusted a user id the caller supplied; its twin was later found writable
 by anon. Any signed-in user could set their own plan to lifetime from the browser. A per-user
 spend view was readable with the public key (#2, #56, #85, #86, #171, #228, #267). For every
 new function or view: revoke from public, anon and authenticated, grant only the roles that
 call it, and derive the user from `auth.uid()`. Grant client UPDATE per column. Then test that
 the anon key is refused and the service role still works.
+
+*Docs check, 26 Dec 2026.* Supabase now documents a one-time setup that makes "locked" the default:
+`alter default privileges` statements that revoke new tables, sequences and functions from the API
+roles (and `execute` on functions from public), plus switching off "Automatically expose new tables"
+in the Data API settings. After that a new object needs an explicit grant before the API can reach
+it. Do it once per project, then keep the anon-key test. An ordinary view bypasses RLS by default,
+which Supabase's own page spells out. (supabase.com/docs/guides/api/securing-your-api,
+supabase.com/docs/guides/database/postgres/row-level-security)
 
 **2. Every change applied to the live database gets a migration file in the same change.** Six
 migrations applied through the Supabase MCP existed only in production, the security hardening
@@ -31,6 +40,10 @@ statements and creates no file. Write the file, and read the whole `migration li
 with the version the remote history records: files named `0001` to `0003` against remote
 timestamps read as unapplied, so one `db push` would have re-run the first migration and
 recreated four policies dropped that day (a course site #35).
+
+*Docs check, 26 Dec 2026.* The CLI can recover the missing files itself: `supabase migration fetch`
+writes them from the remote history table with the exact versions. Then compare with `supabase
+migration list`. (supabase.com/docs/reference/cli/supabase-migration-fetch)
 
 **3. Never drop a column in the deploy that stops using it.** A migration goes live at once and
 code goes live on merge. One dropped a column the live code still wrote, and "delete my
@@ -43,13 +56,24 @@ to a misnamed column and still answered 200; test seed inserts failed and the as
 for the wrong reason (#126, #129, #141, #170, #171, #231). Handle `error` on every call, and
 write the main row first: never put it inside the success branch of an optional call.
 
+*Docs check, 26 Dec 2026.* supabase-js has `.throwOnError()`, which makes a query throw, so the
+check cannot be forgotten on one call. Use it on writes that must not fail silently.
+(supabase.com/docs/reference/javascript/throwonerror)
+
 **5. "Only one of these" is a unique index and an upsert.** Read-then-write loses races. A push
 registration would have sent every notification twice; double taps filed duplicate reports; a
 retry wrote a second turn and charged two (#145, #151, #223, #237, #273). Use a unique index
-(partial where needed) with an upsert, or an idempotency key the client reuses on retry, and
+with an upsert (for a partial index, a plain insert that treats a duplicate as done), or an
+idempotency key the client reuses on retry, and
 test it with about a dozen concurrent requests. PostgREST cannot use an expression index as the
 conflict target: an upsert on `lower(email)` wrote nothing and reported success. Index the plain
 column and normalise in code.
+
+*Docs check, 26 Dec 2026.* The limit on expression indexes covers partial ones too. An upsert
+through PostgREST can only target a full unique constraint on plain columns. With a partial unique
+index, do a plain insert and treat error 23505 as "already exists".
+(docs.postgrest.org/en/v14/references/api/tables_views.html,
+postgresql.org/docs/current/sql-insert.html)
 
 **6. A destructive query is exactly as narrow as what the user confirmed.** A "replace your
 world" commit had no LIMIT and would have deleted all seven worlds of a subscriber after a
@@ -86,11 +110,20 @@ silent. A cost test read a timeout as "$0 spent" (#447, #515, #516, #533). Preco
 reports inside the database into a table, page large repairs into small windows, and treat a
 statement timeout (57014) as unknown.
 
+*Docs check, 26 Dec 2026.* The cut-off depends on the role: 3 seconds for anon, 8 for authenticated,
+and the service role inherits 8. It can be raised per role, but for a report, precomputing is still
+the fix. (supabase.com/docs/guides/database/postgres/timeouts)
+
 **11. Index what recurring queries filter and sort by, and every pointer column a delete has to
 check.** Each undone fact took 2.1 seconds because a pointer column had no index, so 29 of 857
 undos timed out and left facts behind. A nightly job spent over 5 seconds per player ordering
 rows by time and ran out of its 5 minutes most nights (#305, #446, #516, #522, #544). Run
 EXPLAIN on every cron and report query at production size, and log each job's runtime.
+
+*Docs check, 26 Dec 2026.* Postgres never indexes a referencing column by itself. Supabase's
+Performance Advisor lists every foreign key without an index (lint 0001), so read it after each
+schema change and do not wait for a slow delete.
+(supabase.com/docs/guides/database/database-advisors)
 
 **12. The service role sees through RLS.** "Remove from library" hid rows through RLS only. A
 server route's service-role lookup handed the removed rows back: 694 worlds of 291 players
@@ -130,6 +163,12 @@ caused a 3 to 4 minute outage with "max client connections reached", because a f
 runs no timers and its idle connections never close. There the pool is larger than one with
 short idle and connect timeouts, and each request is held open until its connections idle out.
 Vercel's `attachDatabasePool` does that for other libraries but not for postgres.js.
+
+*Docs check, 26 Dec 2026.* Supabase documents all of this. Transaction mode does not support query
+pipelining, session settings do not carry from one query to the next (set a timeout on the role or
+the function, not with `SET` in the session), and postgres.js needs `prepare: false` there.
+Supabase's own serverless sample is `max: 1` with `prepare: false`.
+(supabase.com/docs/guides/database/connecting-to-postgres)
 
 **18. Prefer Drizzle's typed operators to raw `sql` templates.** A raw template cooks escape
 sequences, so `\D` reached Postgres as `D` and a phone search stripped the letter D. A `LIKE`

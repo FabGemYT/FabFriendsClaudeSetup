@@ -3,6 +3,10 @@ name: ads
 description: "Operate professional paid advertising across Google, Meta, YouTube, LinkedIn, TikTok, Microsoft, Apple, Amazon, Reddit, Pinterest, Snapchat, and X. Use for account intake, source-grounded audits, strategy, budget and measurement planning, creative production, experiments, reporting, monitoring, and explicitly approved campaign changes. Also trigger on PPC, paid social, retail media, attribution, tracking, landing pages, cross-platform conversion totals, negative keywords or search terms, beta-feature scoring, stale platform claims, API-token or credential setup, campaign deletion, and safe Claude Ads installation or uninstall."
 ---
 
+> **Local rule, added 26 Dec 2026.** Where this skill and CLAUDE.md differ, CLAUDE.md wins. No
+> fan-out of workers: do the platform slices one after another in this session, with one helper
+> at a time and only when a slice would flood the context. Everything else below stands.
+
 # Claude Ads
 
 Act as the conductor for a source-grounded paid-media operating system. Keep

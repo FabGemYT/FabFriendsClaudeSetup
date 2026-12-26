@@ -1,5 +1,5 @@
 ---
-description: Sign-in and security lessons mined from the PR history in December 2026. Identity and entitlement decided on the server, redirect targets, every shape a Supabase sign-in link can take, browser security headers, rate limits, Supabase email limits, honeypot fields and secret comparison. Loads when auth, callback, middleware or API route code is touched; read it before planning anything a signed-in user can do.
+description: Sign-in and security lessons mined from the PR history in December 2026. Identity and entitlement decided on the server, redirect targets, every shape a Supabase sign-in link can take, browser security headers, rate limits, Supabase email limits, honeypot fields and secret comparison. Loads when auth, callback, middleware (proxy on Next 16) or API route code is touched; read it before planning anything a signed-in user can do.
 paths:
   - "**/auth/**"
   - "**/*auth*"
@@ -7,6 +7,7 @@ paths:
   - "**/signin/**"
   - "**/callback/**"
   - "**/middleware.*"
+  - "**/proxy.*"
   - "**/app/api/**"
   - "**/pages/api/**"
 ---
@@ -38,12 +39,26 @@ which points at the clock and not at the mismatch (#54, #55, #57, #142, #144, #2
 try the correct OTP types, put the code in every email template, and inside an app WebView pass
 an id token, never a cookie.
 
+*Docs check, 26 Dec 2026.* Supabase confirms the cause: a PKCE link can only be exchanged in the
+browser and on the device that asked for it, so a link opened from a phone's mail app fails by
+design. A `token_hash` link verified with `verifyOtp` works from any browser, and Supabase's own
+examples verify it with the `email` type. `linkIdentity` belongs to manual identity linking, which
+is a project setting that has to be switched on first.
+(supabase.com/docs/guides/auth/sessions/pkce-flow,
+supabase.com/docs/guides/auth/auth-email-passwordless,
+supabase.com/docs/guides/auth/auth-identity-linking)
+
 **4. Send the browser security headers, and compare secrets in constant time.** The site sent
 only HSTS, so any site could load it in an invisible frame over its own buttons, the cancel
 and delete-account buttons included. Cron secrets were compared with `!==` while webhooks used
 constant time (#207, #246). Send `X-Frame-Options: DENY`, `frame-ancestors 'none'`, `nosniff`,
-a Referrer-Policy and a Permissions-Policy that leaves `payment` open, route every secret check
+a Referrer-Policy and a Permissions-Policy that allows `payment` only where the checkout needs it, route every secret check
 through one constant-time helper, and test both against a running server.
+
+*Docs check, 26 Dec 2026.* The browser's default for `payment` is this site only. A checkout that
+opens in a frame from the gateway's own origin needs that origin named in the policy, which is
+narrower than opening the feature to every origin.
+(developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Permissions-Policy/payment)
 
 **5. A token in a URL ends up in analytics.** Partner dashboard tokens carried in the address
 were stored by the analytics tool in clear text, and a session recorder captured an admin page
@@ -66,11 +81,22 @@ they had used the wrong email (a course site #6, #33). Set `rate_limit_email_sen
 SMTP is configured, create server-side users with `email_confirm: true`, and show the cooldown
 as a countdown, not as an error.
 
+*Docs check, 26 Dec 2026.* Which limit a project ends up with depends on how SMTP was switched on.
+In the dashboard, the limit moves to 30 emails an hour by itself. Through the Management API, it
+stays at 2 an hour until `rate_limit_email_sent` is set. The gap between two emails to the same
+person is 60 seconds by default. Read the live value back either way.
+(supabase.com/docs/guides/auth/auth-smtp, supabase.com/docs/guides/auth/rate-limits)
+
 **8. A honeypot field has a name no browser autofills, and a suspected bot is stored, not
 dropped.** A form took 405 visits in 36 hours and recorded one application, the owner's own
 test: Chrome filled the hidden `company` field, the server took real people for bots, and it
 answered "success" (a course site #42, #43). Use a field name no autofill targets, keep every
 submission with a flag, and compare submissions with visits after launch.
+
+*Docs check, 26 Dec 2026.* Vercel's BotID does this job without a hidden field. Its Basic check is
+invisible, is read on the server with `checkBotId()`, and is free on every plan. Use it as the first
+filter and keep the honeypot as a second signal. A flagged submission is still stored.
+(vercel.com/docs/botid)
 
 Seen again in a second product: rule 1 in an online store #7, #11, #36, and rule 4 in an online store #7,
 #10, #13. Seen again in a third: rule 1 in a live mobile app #4, #56, #150, and rule 3 in a live mobile app

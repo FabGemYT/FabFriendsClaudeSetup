@@ -40,6 +40,14 @@ got four subscription objects, two active, and was **charged twice** out of five
 - **Do not trust the gateway to deduplicate.** Razorpay's subscription list refuses a `customer_id`
   filter, and `fail_existing: 0` still minted two customers for one email.
 
+*Docs check, 26 Dec 2026.* A partial unique index stops the second row on a plain insert, which is
+what this rule needs: insert, and treat error 23505 as "already exists". It cannot be the target of
+an upsert through PostgREST, because Postgres matches a partial index only when the statement
+repeats the index's WHERE condition, and `on_conflict` sends column names alone. `fail_existing`
+returns the existing customer only when the email and the phone both match, and only when it is sent
+as the string "0". (postgresql.org/docs/current/sql-insert.html,
+docs.postgrest.org/en/v14/references/api/tables_views.html, razorpay.com/docs/api/customers/create/)
+
 **3. An event that names the PAYMENT does not name the PERSON.** Razorpay writes `notes` only on the
 objects you create, the subscription and the order, never on the payment. So a handler reading the
 payer from `payload.<entity>.notes` does nothing at all on `payment.captured`, `payment.failed` and
@@ -51,12 +59,28 @@ on that account differ from the login email). Empty `notes` arrives as `[]`, an 
 `notes.user_id` is `undefined` rather than an error: it fails silently forever.
 **Test every event type separately; green on one proves nothing about the others.**
 
+*Docs check, 26 Dec 2026.* Two narrower cases do carry notes. `order.paid` includes the order
+itself, so the notes of an order we created ourselves are readable at `payload.order.entity.notes`.
+And `notes` passed in the Checkout options are stored on a payment made through that checkout. A
+renewal has no checkout, so the invoice route above stays the one that always works.
+(razorpay.com/docs/webhooks/payloads/payments/,
+razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps/)
+
 **4. An uncollected first payment never starts the subscription.** Left `authorized`, the
 subscription stays `created` with `auth_attempts: 0`, `subscription.charged` never fires, and
 capturing it later **takes the money without activating anything**. Uncaptured authorisations
 auto-refund after **3 days**. So subscribe to `payment.authorized` and capture from the webhook,
 grant on `subscription.activated` as well as `.charged`, and **reconcile daily against the
 PROVIDER**, your own tables cannot show a customer they have no row for.
+
+*Docs check, 26 Dec 2026.* Razorpay captures a completed payment automatically by default. A payment
+stays `authorized` on a late authorisation, or when the account's capture setting was changed, and
+the auto-refund timeout is a dashboard setting between 12 minutes and 3 days (3 days by default). So
+read the account's capture setting first. The webhook capture is the backstop for late
+authorisations, not the main route. `subscription.activated` also fires when a subscription comes
+back from `pending` or `halted`, and then only later invoices are charged, so the same grant
+restores access after a card update. (razorpay.com/docs/payments/payments/capture-settings/,
+razorpay.com/docs/webhooks/subscriptions/)
 
 > The 2026-08-19 case was a confirmed gateway OUTAGE, and that is the trap. Their incident caused
 > the stuck capture, but **once it was captured by hand the events arrived correctly and our handler
@@ -73,6 +97,14 @@ delete the auth row. Rotating the id is the part that matters: the old one sits 
 notes next to the email, so keeping it is pseudonymisation, which is still personal data. Cancel the
 subscription on the way out and disclose in the UI what is kept.
 
+*Docs check, 26 Dec 2026.* This was learned on a web game. For an app in the App Store, Apple's page
+asks for the whole account record and its personal data to be deleted, says content the person
+created and shared is included, and allows keeping only what the law requires. It does not name
+anonymising as an alternative. So keeping content under a new id inside a store app is a legal call
+to confirm first, not a documented option. Apple also asks the app to tell subscribers that billing
+continues through Apple until they cancel there, and to revoke Sign in with Apple tokens on
+deletion. (developer.apple.com/support/offering-account-deletion-in-your-app/)
+
 **6. Read your own dunning copy before it can send.** The card-refused email was unreachable for the
 product's whole life; when it could finally send, it turned out to be written for a renewal, and
 **every real failure had been somebody's FIRST payment**. It told people who had never subscribed
@@ -82,10 +114,17 @@ decline reasons in it rather than billing boilerplate.
 **7. BEFORE ASKING A PROVIDER TO ENABLE SOMETHING, CHECK WHETHER IT IS A FLAG IN YOUR OWN
 CHECKOUT.** Learned the embarrassing way on 2026-09-03: a support email was drafted asking Razorpay
 to "switch on In-Session Retries", and it was never theirs to switch. `retry: { enabled: true }` is
-a Standard Checkout option, its web default is **false**, and it had never been sent since the day
-the integration was written. Their published figures are a 3-4% lift on international card success
+a Standard Checkout option of our own, and it had never been sent since the day the integration
+was written. Their published figures are a 3-4% lift on international card success
 and ~40% fewer failed attempts, and it cost one line. `max_count` is Android/iOS only and does
 nothing on web.
+
+*Corrected 26 Dec 2026.* This rule used to say the option's web default is false. That was never
+measured. Razorpay's page lists `retry.enabled` as true by default, and a live web game's own payments
+agree: on 22 August, before the option was ever sent, ten attempts shared one order id inside one
+sheet (#220). Send the option explicitly anyway, so the behaviour does not hang on a default, and
+read what the live checkout sends before asking the provider for anything.
+(razorpay.com/docs/payments/payment-gateway/web-integration/standard/integration-steps/)
 
 **What actually is the provider's to enable**, on this account: **non-3DS processing** (dashboard
 request, risk-team decision, shifts all chargeback liability to you, and the dashboard refuses a
@@ -117,6 +156,10 @@ the exact bug that once gave one player two subscriptions and a double charge. H
 the failure, hold the explanation too, and release both on `ondismiss` -- with a long backstop timer
 so a sheet that never fires ondismiss cannot strand the button.
 
+*Docs check, 26 Dec 2026.* Retrying inside the sheet is Razorpay's default, so this applies whether
+or not `retry` is sent. With `retry` switched off, `ondismiss` also fires when the sheet closes
+after a failure. (same page as rule 7)
+
 **A SUBSCRIPTION IS A COUNT, AND THE PROVIDER WILL NOT LET IT BE PERPETUAL.** Razorpay requires
 `total_count` on create and refuses the request without it: no null, no zero, no "until cancelled".
 Whatever number goes in is the number of times that customer will EVER be charged. Ours was 12
@@ -146,6 +189,11 @@ final period; a cancelled one owes them to the end of the cycle. Gate on `paid_c
 as the date, because an ABANDONED checkout also carries a future end date and owes nothing (150 of
 187 objects on the a live web game account are exactly that shape).
 
+*Docs check, 26 Dec 2026.* Razorpay sends `subscription.completed` when the last invoice is
+generated, which is not the same as paid. So a completed subscription owes its final period only if
+that last invoice was paid. Check it like any other cycle.
+(razorpay.com/docs/webhooks/subscriptions/)
+
 **A HALTED SUBSCRIPTION'S CURRENT PERIOD IS THE ONE IT FAILED TO COLLECT (a live web game, 27 Sep 2026).**
 Razorpay opens the next cycle and THEN charges it; after the retries fail it moves the subscription
 to `halted` and keeps reporting that uncollected cycle as `current_start` / `current_end`, with
@@ -153,10 +201,16 @@ to `halted` and keeps reporting that uncollected cycle as `current_start` / `cur
 had paid once and been refused the next month were moved to Free by the halted webhook, then given
 Pro back **every morning** by the reconcile, which read "paid_count 1, current_end next month" as
 time still owed. **Never trust a provider's period end on a subscription it has stopped
-collecting: read the status first, and end paid time at `current_start` for halted.** `pending`
+collecting: read the status first, and end paid time at the last PAID cycle for halted.** `pending`
 keeps its grace (the provider is still retrying). And a safety net that GRANTS on a field must be
 able to TAKE BACK on the same field, or a wrong grant renews itself daily. Applies to every product
 on Razorpay, RevenueCat or any provider that separates "period" from "paid".
+
+*Docs check, 26 Dec 2026.* While a subscription is halted, Razorpay keeps generating an invoice
+every cycle and charges none of them. So `current_start` marks the end of paid time only during the
+first unpaid cycle, and moves on after that. Take paid-until from the last paid invoice. When the
+subscription returns to active, the missed charges are not retried: only later cycles are billed.
+(razorpay.com/docs/payments/subscriptions/states/)
 
 **ASK THE MANDATE HOW LONG A TERM, NOT THE API.** Razorpay's ceiling is 100 years, measured live:
 `total_count` 1200 monthly / 100 yearly accepted, 1201 / 101 return *"Exceeds the maximum
@@ -175,6 +229,10 @@ than an obstacle: the bank agreed an end date at approval and nothing sent to th
 it. **Read every write back** -- status, next charge date, current period, paid count, plan and
 notes all asserted unchanged -- because the only acceptable version of a billing migration is one
 that moves no date, charges nobody, and alters no price.
+
+*Docs check, 26 Dec 2026.* Razorpay also refuses an update on a subscription that is `created`,
+`pending` or `halted`: only `authenticated` and `active` ones can change. A term migration skips the
+others and reports them. (razorpay.com/docs/payments/subscriptions/update/)
 
 **A PLAN CHANGE ON A LIVE SUBSCRIPTION IS `PATCH /subscriptions/{id}` WITH `schedule_change_at:
 "cycle_end"`, AND A PERIOD CHANGE NEEDS `remaining_count` (a live web game, 30 Sep 2026).** Measured in
@@ -217,6 +275,11 @@ columns were empty on all 211 checkout rows (#235, #261, #265). Keep a fixed pri
 exponent per currency, record the quoted currency and amount on every checkout, compute fees in
 the settlement currency, and price on what is netted after fees and local tax.
 
+*Docs check, 26 Dec 2026.* The mistake runs both ways. Razorpay's currency table also lists
+three-decimal currencies (the Bahraini, Jordanian and Kuwaiti dinars), where dividing by a hundred
+is wrong too. Take the exponent for each currency from that table.
+(razorpay.com/docs/payments/payments/international-payments/)
+
 **Build each webhook handler from real captured payloads.** Razorpay sends its unique event id
 in the `x-razorpay-event-id` header, not in the body, so a dedup keyed on a body field never
 fired. A cancellation of a spare subscription would have set a paying customer to the free
@@ -225,6 +288,12 @@ and a restore arrives as TRANSFER with no user or product id. A tier chain with 
 would have sold a month for a $1 test order (#86, #146, #200, #233, #245). Compare the
 cancelled id with the tracked id, keep one shared list of what each event means, and refuse any
 tier that is not on the list.
+
+*Docs check, 26 Dec 2026.* A RevenueCat TRANSFER event has no product id, but it always carries
+`transferred_from` and `transferred_to`, the app user ids on both sides. RevenueCat's own advice is
+to call its customer endpoint (`GET /subscribers`) after any webhook and grant from that answer,
+which removes most per-event logic. (revenuecat.com/docs/integrations/webhooks,
+revenuecat.com/docs/integrations/webhooks/event-types-and-fields)
 
 **Read a provider's acceptable-use policy and merchant requirements before depending on it.** A
 comparison of merchant-of-record options weighed price and conversion and never asked whether
@@ -238,6 +307,12 @@ retry. Vercel ran one scheduled job twice and 230 players got two emails. Every 
 got two receipts, 36 of 36, because two different events each sent one (#304, #573, #580).
 Before an email, a push or a grant, insert a claim keyed on the payment id, the billing cycle
 or the UTC day under a unique index. Skip on a unique violation, and send on any other error.
+
+*Docs check, 26 Dec 2026.* Vercel calls cron delivery best effort. A run can also be skipped with
+nothing in the logs, a failed run is not retried, and a second run can start while the first is
+still going. So a job that matters also needs the "finished" row and the daily count in
+`rules/platform-quirks.md`, item 16. Vercel now files these under Schedules and calls Cron Jobs
+legacy. (vercel.com/docs/cron-jobs/manage-cron-jobs)
 
 **A new kind of purchase means rechecking every webhook branch.** Letting subscribers buy a
 lifetime plan made the old plan's cancellation mark a lifetime owner as ending, and a failed
@@ -289,6 +364,10 @@ said "$4,000 USD" for a charge of ₹380,000 (a digital store #9, #10, #12, #13,
 provider's real checkout from several countries before launch and compare its total with the
 page, fix prices per currency at the provider and read them back, and print the amount and the
 currency from the provider's own record.
+
+*Docs check, 26 Dec 2026.* On Dodo, switching a product to tax-inclusive changes future purchases
+only. Existing purchases and active subscriptions keep the old setting.
+(docs.dodopayments.com/features/tax-inclusive-pricing)
 
 **A webhook event is marked done after its handler finishes.** The event row was written before
 the handler ran, so an attempt that timed out left a row nobody acted on, and the provider's

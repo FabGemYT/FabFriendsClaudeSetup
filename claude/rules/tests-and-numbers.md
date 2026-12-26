@@ -77,6 +77,11 @@ servers with production's flags. The runtime counts too: a pattern that producti
 accepted failed 10 offline tests on the older Node in CI (a live mobile app #174). Pin CI to the
 production runtime version.
 
+*Docs check, 26 Dec 2026.* One place can hold the version for both. `engines.node` in `package.json`
+overrides the Vercel project setting, and `actions/setup-node` reads the same file with
+`node-version-file: package.json`. (vercel.com/docs/functions/runtimes/node-js/node-js-versions,
+github.com/actions/setup-node)
+
 **9. A backtest's ground truth comes from somewhere other than the function under test.** A
 backtest defined "named in the scene" with the same rule that was the bug, so it scored the fix
 as a loss (#301, #314). Derive the truth from a separate signal, such as hand labels, and run
@@ -130,6 +135,11 @@ a package, a break that had just hit another product's release, and a nightly jo
 once because of a package-manager version clash (a live mobile app #82; a digital store #20). Pin
 images and setup actions to tested versions, declare every tool a script calls, and move
 versions on purpose after a test.
+
+*Docs check, 26 Dec 2026.* A version tag on an action can be moved by its owner. GitHub now has a
+workflow lockfile for this (`.github/workflows/actions.lock`, written by the `gh actions-lock`
+extension), which pins every action to a commit. Without it, name each action by its full commit
+SHA. (docs.github.com/en/actions/concepts/security/workflow-dependency-lockfiles)
 
 **18. A test of anything random pins its seed and asserts the rule.** Two tests passed by luck,
 one asserting the exact behaviour a fix had removed: it measured the final hand, which a shuffle

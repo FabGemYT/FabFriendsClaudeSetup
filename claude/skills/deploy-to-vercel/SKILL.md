@@ -60,15 +60,24 @@ will be MISSING from the build unless you push it up first.
    ```
 2. Compare against the keys the code references (`process.env.*`, `NEXT_PUBLIC_*`) and
    anything the user just added to `.env.local`.
-3. For each key the build needs that is missing on Vercel, push it via stdin
-   (prod/preview are sensitive by default; never `--value`, which can save an empty
-   string, bug #16160):
+3. For each key the build needs that is missing on Vercel, set it through Vercel's REST API.
+   No temporary file is written, and the value never appears in the command:
    ```bash
-   printf '%s' "$VALUE" > /tmp/v && vercel env add KEY production < /tmp/v && rm /tmp/v
+   # VALUE is read from its file first (file first, then reference), never typed.
+   # PROJ and TEAM are projectId and orgId in .vercel/project.json (written by `vercel link`).
+   export VALUE="$(grep -E '^KEY=' .env.local | head -1 | cut -d= -f2-)"
+   node -e 'process.stdout.write(JSON.stringify({key:process.argv[1],value:process.env.VALUE,type:"encrypted",target:process.argv.slice(2)}))' KEY production preview \
+     | curl -sS -X POST "https://api.vercel.com/v10/projects/$PROJ/env?upsert=true&teamId=$TEAM" \
+         -H "Authorization: Bearer $VERCEL_TOKEN" -H "Content-Type: application/json" --data-binary @-
    ```
-   Add to `preview` too if previews need it. The CLI cannot target `preview` non-interactively
-   on this machine; use the REST API (`POST /v10/projects/{id}/env?teamId=...&upsert=true` with
-   `$VERCEL_TOKEN`, see rules/secrets-map.md).
+   List the targets it needs after the key (`production`, `preview`, `development`).
+   `$VERCEL_TOKEN` is read from `~/.claude/.env.local` into the variable first
+   (rules/secrets-map.md). Tested 26 Dec 2026 with quotes, a backslash, a dollar sign, a
+   newline and a non-ASCII letter in the value: the same value read back, and a second write
+   replaced the first. Do not use `vercel env add` here: with `--value` and `--sensitive` it
+   can save an empty string and report success (vercel/vercel #16160, still open that day).
+   A changed variable reaches a running site only after a rebuild, and that rebuild is yours:
+   `vercel redeploy <deployment-url-or-id> --target=production` (CLAUDE.md, FOUNDATION).
 4. Verify without leaking: `vercel env ls` shows names only (sensitive values never
    print). That is your redacted confirmation.
 

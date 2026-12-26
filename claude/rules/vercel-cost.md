@@ -41,6 +41,10 @@ There were two causes, and the order of the sections below is the order to check
     unfiltered lines (50 per call). Every "bot" came back identical.
   - `vercel logs` also filters to the current git branch unless given `--no-branch`: on a PR
     branch, production's logs come back empty.
+  - *Docs check, 26 Dec 2026.* All three are true of the CLI on the laptop (54.x; check
+    `vercel --version`). From v64 on, `vercel logs` has no branch filter at all, searches with
+    a KQL `--query`, and lists request records with `vercel logs requests`. After any upgrade,
+    prove that a filter really narrows the result before trusting it. (vercel.com/docs/cli/logs)
 - **What it was:**
   - "Lightpanda/1.0", a free headless browser, sent 15.3M of 16.2M requests a day.
   - It came through thousands of home connections (Turk Telekom, Iraqi, Uzbek, Moroccan and
@@ -60,6 +64,13 @@ There were two causes, and the order of the sections below is the order to check
       # about 10 minutes later, once the rule's matches are all the target:
       vercel firewall rules edit "Block Lightpanda scraper" --action deny --yes
       vercel firewall publish --yes
+
+  *Docs check, 26 Dec 2026.* Those are the commands of the CLI on the laptop (54.x). From v64 on
+  (the watchdog pins 68.9.0), `rules edit` is `rules update`, and `publish` takes
+  `--confirm-name <project> --effects-digest <digest>` after a first run that prints the digest.
+  Run `vercel firewall rules --help` and use the form that CLI prints. Vercel's page also asks an
+  agent to show the staged change to a person before it confirms a publish.
+  (vercel.com/docs/cli/firewall)
 
   a live mobile app logged 108,600 matches in 10 minutes, all Lightpanda, then denied it.
   - A scraper that renames itself keeps its JA4: add a second rule on `ja4_digest`, also
@@ -103,6 +114,9 @@ There were two causes, and the order of the sections below is the order to check
   - An ISR write when the page is built (8 KB units).
   - ISR reads.
   - A CDN request even when cached.
+  - Fast Data Transfer, the bytes from the CDN to the visitor or crawler, on every request.
+    (Added 26 Dec 2026 from vercel.com/docs/manage-cdn-usage. Origin transfer and ISR reads
+    happen only when the CDN's own copy has run out; CDN cache reads are free.)
 - **The estimate:** pages × (HTML + RSC payload) × crawls a day × the region's price per GB,
   plus the writes. Measure one real page first:
 
@@ -128,7 +142,8 @@ There were two causes, and the order of the sections below is the order to check
     107, London 113, Frankfurt 127, Singapore 65, UAE 27.
   - **Content pages cannot simply move later.**
     - Next.js on Vercel honours a per-page `preferredRegion` only on edge-runtime pages (Next 16
-      docs), and pages that read a database run on Node.
+      docs), and pages that read a database run on Node. Next 16 now marks `preferredRegion`
+      deprecated altogether (docs check, 26 Dec 2026).
     - The ISR cache follows the project's default region (Vercel docs).
     - Moving content pages therefore means moving the whole project's home and pinning every
       database-heavy route back. That pinning is undocumented for Next.js routes, and if one pin
@@ -177,7 +192,9 @@ There were two causes, and the order of the sections below is the order to check
   14 of 21 measured came out different.
 - **Text that only changes with a merge:** `export const revalidate = 2592000` (30 days, a plain
   number, since Next must read it statically). Keep a day only where the data changes outside
-  deploys. Pin each route's period in a test (`eval/test-isr-refresh.ts`).
+  deploys. Pin each route's period in a test (`eval/test-isr-refresh.ts`). With Cache
+  Components switched on in Next 16 the `revalidate` export is removed and the period is set
+  with `cacheLife` (docs check, 26 Dec 2026).
 - **Every production deploy starts an empty ISR cache** (one cache per deployment), so every
   crawled page is rebuilt again. 96 merges in 12 days meant $21 to $25 a day in writes on
   busy days. On a big site, merge a batch in one sitting rather than spread over the day.
@@ -206,9 +223,15 @@ There were two causes, and the order of the sections below is the order to check
 - **An alert is the owner's:** Spend Management (team Settings > Billing) can email the owner at a threshold.
   Money settings are the owner's; recommend it once, never change it.
   - A budget emails at 50%, 75% and 100%.
-  - It counts on-demand charges after the plan's $20 included credit.
+  - A team budget counts metered usage beyond the Pro plan's monthly credit. A budget can also
+    be set for one project, call a webhook, or pause production (docs check, 26 Dec 2026:
+    vercel.com/docs/spend-management).
   - A budget set after a spike trips on spend that already happened. The owner's $300 budget, set
     7 Dec, stood at $239.88 that day.
+- **Flat Rate CDN (docs check, 26 Dec 2026):** Vercel now sells fixed monthly tiers for CDN
+  requests and transfer. The lowest tier comes with Pro (1M requests, 1 TB), and paid tiers
+  start at $20 a month for 10M requests. It does not cover origin transfer or ISR reads and
+  writes. A money setting, so the owner's: mention it once. (vercel.com/docs/pricing/flat-rate-cdn)
 
 ## 6. The watchdog: the next scraper is caught within hours
 
@@ -248,4 +271,6 @@ The owner as the second exception to "nothing scheduled".
   `--day=YYYY-MM-DD` judges a past bill. A pull request that touches it runs the dry run.
 - **The CLI runs without a shell**, because user agents are written by whoever sends the
   requests; a rule is only ever made from a token matching a strict pattern.
-- **Cost:** about 2 minutes of GitHub Actions a run, ~240 of the free 2,000 a month.
+- **Cost:** about 2 minutes of GitHub Actions a run, ~240 minutes a month, inside the plan's
+  included allowance (GitHub now states it in dollars, at $0.006 a Linux minute; docs check,
+  26 Dec 2026).

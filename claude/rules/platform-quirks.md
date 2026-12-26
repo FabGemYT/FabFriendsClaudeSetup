@@ -8,6 +8,7 @@ paths:
   - "**/lib/**"
   - "**/scripts/**"
   - "**/middleware.*"
+  - "**/proxy.*"
   - "**/next.config.*"
   - "**/vercel.json"
   - "**/robots.*"
@@ -21,6 +22,11 @@ writing down: the code looks right, the number is simply wrong, and it stays wro
 **1. THE TRANSPORT CAPS EVERY READ AT 1,000 ROWS AND SAYS NOTHING.** PostgREST answers with at
 most a thousand rows, `error: null`, no truncation flag. A query asking for 277,573 rows and a
 query asking for a thousand are indistinguishable from the calling code.
+
+*Docs check, 26 Dec 2026.* The 1,000 is a Supabase project setting (max rows, in the API settings),
+not a fixed limit of the transport, and Supabase advises keeping it low. A read can ask for the real
+total with `count: 'exact'`, which is how a cut-off read is detected.
+(supabase.com/docs/reference/javascript/select)
 
 **NINE separate defects in one project.** Each looked like something else at the time:
 
@@ -49,10 +55,21 @@ commit and is not the merge gate.
 different pages get different cache entries. **Measure it with a header dump before relying on
 it**, the whole geo-pricing design rests on this being true.
 
+*Docs check, 26 Dec 2026.* Vercel documents the cache key as the method, the request URL, the host,
+the deployment and the scheme, and says nothing about `X-Matched-Path` or rewrites. So separate
+entries per rewrite are observed behaviour, not a promise, and the header dump stays essential. The
+documented way to cache one address differently per country is a `Vary: X-Vercel-IP-Country` header
+on the response. (vercel.com/docs/caching/cdn-cache/purge, vercel.com/docs/caching/cdn-cache)
+
 **4. A `noindex` ON A REWRITE TARGET APPLIES TO THE SOURCE URL.** If `/pricing` is rewritten to
 `/pricing/c/INR`, then a noindex on the second is a noindex on `/pricing` for everyone the rewrite
 applies to. Use **robots.txt**, which matches the requested URL and never sees an internal
 rewrite.
+
+*Docs check, 26 Dec 2026.* robots.txt stops crawling, not indexing. Google says a blocked page can
+still appear in results if other pages link to it, and a noindex on a blocked page is never seen. So
+use robots.txt here only to keep crawlers off the internal address, never on a page that has to drop
+out of the index. (developers.google.com/search/docs/crawling-indexing/block-indexing)
 
 **5. RLS ON WITH NO POLICIES MEANS DENY-ALL,** which is the safe direction, but a client read
 returns an empty list rather than an error, so a feature reading a service-role-only table looks
@@ -77,6 +94,10 @@ plain `node script.mjs`.
 first push of a feature branch as `target: production` and aliased it to `<project>.vercel.app`;
 every later push built as a preview. So on any new project, put `main` live first (create the
 project, then deploy `main` or push to it) before any branch push, or unmerged code goes live.
+
+*Docs check, 26 Dec 2026.* Vercel now documents this: the first deployment of a new project is
+always a production deployment, from Git or from the CLI, and that still holds if the first one
+failed. (vercel.com/docs/deployments/environments)
 
 **10. THE PRODUCTION `<project>.vercel.app` ADDRESS SERVES THE WHOLE SITE, OPEN TO SEARCH ENGINES.**
 Measured 29 Nov 2026 (a live mobile app): `mobile-app.vercel.app` answered 200 with no
@@ -104,12 +125,22 @@ The build had passed on a branch without that line (a live web game #258). Write
 `revalidate` and the like as plain numbers, check them against the shared constant in a test,
 and build the merged result before calling it done.
 
+*Docs check, 26 Dec 2026.* On Next 16 with Cache Components switched on, the `dynamic`, `revalidate`
+and `fetchCache` exports are removed altogether, and caching is set with `'use cache'` and
+`cacheLife`. `maxDuration` stays.
+(nextjs.org/docs/app/api-reference/file-conventions/route-segment-config)
+
 **13. Decide per-request facts on the server, and never read a server env var in client code.**
 A client component read a flag that was not `NEXT_PUBLIC_`, found `undefined`, failed open and
 showed live buy buttons on a closed store. A client-side app check painted the wrong content
 for a frame. `headers()` in a shared footer made the browse and pricing pages dynamic (a live web game
-#136, #153, #165, #204, #223, #224). Gate in middleware for prerendered pages and pass server
+#136, #153, #165, #204, #223, #224). Gate in middleware (`proxy` since Next 16) for prerendered pages and pass server
 flags down as required props.
+
+*Docs check, 26 Dec 2026.* Next replaces a variable without the `NEXT_PUBLIC_` prefix with an empty
+string in the browser. Put `import 'server-only'` at the top of every module that reads a server
+variable: a client import of it then fails the build, and nothing fails open.
+(nextjs.org/docs/app/guides/data-security)
 
 **14. A missing production env var must fail loudly.** Production `NEXT_PUBLIC_SITE_URL` was
 localhost, so the sitemap, the canonicals and the share tags all pointed at localhost. Store
@@ -124,6 +155,12 @@ emails and push sweep behind it never ran (a live web game #171). Put money and 
 slow calls a few at a time, and stop the loop on a wall clock well under the limit (the fix
 ran five at a time and stopped at 240 seconds).
 
+*Docs check, 26 Dec 2026.* 300 seconds is Vercel's default, not the ceiling: a Pro project can set a
+default of up to 800. And `getDeadline()` from `@vercel/functions` returns the real cut-off time of
+the running call, so a loop can stop a margin before it without a hard-coded number.
+(vercel.com/docs/functions/configuring-functions/duration,
+vercel.com/docs/functions/functions-api-reference/vercel-functions-package)
+
 **16. A scheduled job that dies leaves no trace.** Two nightly jobs hit their 5-minute limit
 every night from mid-October, and Vercel kept no record of it, so win-back emails, a credit
 alarm and a price watch stopped without a word. The morning check then timed out too (a live web game
@@ -137,15 +174,30 @@ honoured (a live web game #516, #517, #536). Pin cron and database-heavy routes 
 region in `vercel.json`, confirm it in the `x-vercel-id` header, and guard the setting with a
 test. `rules/vercel-cost.md` has the cost side of regions.
 
-**18. In middleware, check the Supabase session locally.** Middleware called `getUser()`, a
+*Docs check, 26 Dec 2026.* Next's per-page `preferredRegion` is deprecated, which is why it was not
+honoured. Vercel's advice is to set the project's default function region next to the database
+(dashboard or `vercel.json`), and to override per function only for a second data source.
+(vercel.com/docs/functions/configuring-functions/region,
+nextjs.org/docs/messages/preferred-region-deprecated)
+
+**18. In middleware (`proxy` since Next 16), check the Supabase session locally.** Middleware called `getUser()`, a
 network call to the Auth server, before about 280,000 requests a day and never used the result.
 `getClaims()`, a local signature check with a cached key, halved the response time (a live web game
 #584). Call `getUser()` only in routes that need a verified user.
+
+*Docs check, 26 Dec 2026.* `getClaims()` is local only on a project that uses asymmetric signing
+keys. On the older shared secret it calls the Auth server on every request, exactly like
+`getUser()`. Check which one a project uses before counting on the saving.
+(supabase.com/docs/reference/javascript/auth-getclaims)
 
 **19. A replaced image or asset gets a new filename.** Browsers, CDNs and mail clients keep old
 copies: redrawn pictures would have kept showing the old ones for up to 31 days under the same
 names (a live web game #496, #545, #584). Put a version in the path whenever content changes, and never
 overwrite a cached file in place.
+
+*Docs check, 26 Dec 2026.* On Vercel, `vercel cache invalidate --srcimg <path>` marks every size of
+one source image stale on the CDN. Browsers and mail clients still hold their own copies, so the new
+filename stays the rule. (vercel.com/docs/caching/cdn-cache/purge)
 
 **20. A `transform` on an ancestor captures `position: fixed`.** A sticky action bar pinned
 halfway down the page because a utility class left a transform on its wrapper, and its empty
@@ -161,6 +213,11 @@ above dialogs, and click a menu inside a dialog in a browser test.
 font fetch timed out during a production build, so a merged PR did not go live until the
 deploy was retried by hand (an online store #95, #105). Retry timeouts and 5xx with backoff, fail at
 once on 404, and drop failed entries from the cache.
+
+*Docs check, 26 Dec 2026.* `next/font/google` already retries each fetch three times. A font that
+still breaks a build is fixed for good by keeping the file in the repo and loading it with
+`next/font/local`, which needs no network at build time. (github.com/vercel/next.js,
+packages/font/src/google/fetch-css-from-google-fonts.ts)
 
 **22. A cached page whose loader swallows a database error caches the error.** During a
 70-second database blip a page was cached for a day without its counts. Later 381 renders
@@ -197,6 +254,12 @@ three pages were refreshed, so the cart, opened for the first time three days la
 size as sold out with a total of Rs 0 while 9 were in stock (a second online store #18, #21, #26).
 Revalidate in the background, then have a job open every page that shows that data before
 buyers and crawlers do, and test the first load after a change, not the second.
+
+*Docs check, 26 Dec 2026.* On Next 16 this is the documented default: `revalidateTag` with the `max`
+profile serves the old page while the new one builds. For stock and prices, `revalidateTag(tag, {
+expire: 0 })` makes the next visit wait for fresh data, and `updateTag` does the same inside a
+Server Action. With those, the warm-up job is only needed where old-page-first is kept on purpose.
+(nextjs.org/docs/app/api-reference/functions/revalidateTag)
 
 Seen again in a third product: item 11 in a live mobile app #25, #26, #99, and item 17 in a live mobile app #2.
 In the smaller products: item 12 in a live mobile app #38, #39; item 14 in a course site #1, #12 and

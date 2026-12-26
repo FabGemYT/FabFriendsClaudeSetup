@@ -92,6 +92,11 @@ a flag permanently false, scored a mini-game 0 out of 10 every time, and let a t
 overwrite the screen with an old row (a live web game #32, #56, #71, #98, #120). Use refs for values
 read in intervals and stream handlers.
 
+*Docs check, 26 Dec 2026.* React 19.2 has a hook for exactly this. Put the code that must read the
+latest props or state in `useEffectEvent` and call it from the Effect; it is left out of the
+Effect's dependencies on purpose. Refs stay the answer for callbacks started outside an Effect.
+(react.dev/reference/react/useEffectEvent)
+
 **11. An automatic retry treats every complete answer as final.** A screen's retry read a JSON
 200 answer as a dropped stream and re-sent the same move every few seconds for two minutes,
 each send charged; one player lost 125 turns (a live web game #339, #410). List every shape the

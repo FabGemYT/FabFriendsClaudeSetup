@@ -67,10 +67,17 @@ to crawlers from June to November, and new pages under the same gate would have 
 the server, and keep a test that fetches each page type without JavaScript and finds its main
 text.
 
-**9. A share image stays under about 300 KB.** WhatsApp showed no preview at all above that:
-the first share cards were 385 to 461 KB and would have posted with no picture (a second online store
-#9). Render share cards as JPEG, assert their size in the build, and keep prices and stock off
+**9. A share image stays under about 300 KB.** The first share cards were 385 to 461 KB and
+were rebuilt as small JPEGs before launch, on the belief that WhatsApp drops the picture above
+about 300 KB (a second online store #9). Render share cards as JPEG, assert their size in the build, and keep prices and stock off
 them, because previews are cached and forwarded.
+
+*Docs check, 26 Dec 2026.* The 300 was never measured. WhatsApp's own page sets the image limit at
+600 KB, at least 300 px wide and no wider than 4:1, wants the head with the share tags inside the
+first 300 KB of the page, and needs the share title, text and address tags to be present and not
+empty. Keep 300 KB as the target. 600 KB is where the picture is dropped for certain.
+`bin/site-basics.mjs` checks both.
+(developers.facebook.com/documentation/business-messaging/whatsapp/link-previews/)
 
 Seen again in a third product (a live mobile app): rule 2 in #31, #126, #212; rule 4 in #127, #188;
 rule 6 in #126, #151, #175. In the smaller products: rule 1 in a course site #20, and rule 2 in
@@ -81,3 +88,10 @@ a digital store #13.
 - Local-language buying words taken from real Search Console queries (an online store #142).
 - Sitemaps split by page type, so Search Console counts each (an online store #143).
 - Landing visitors on their phone's language while never redirecting crawlers (an online store #126).
+
+
+*Docs check, 26 Dec 2026.* Google's advice is stricter than the last line above: do not redirect
+people by language either. Offer a link to the other language, keep every language on its own
+address with hreflang, and never make the behaviour depend on spotting a crawler (Googlebot crawls
+from the US and sends no language header).
+(developers.google.com/search/docs/specialty/international/managing-multi-regional-sites)

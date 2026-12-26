@@ -207,6 +207,8 @@ on an already-merged PR branch. The hook prevents pushes to main; starting fresh
 - End on a fresh, PR-ready branch. Open the PR and share the link.
 - After a merge, confirm it actually landed on main, and that production is serving that
   commit, before reporting success.
+- On a site customers see, run `bin/site-basics.mjs` on the preview and fix what it calls
+  missing before calling the PR ready (`rules/site-basics.md`).
 - Say which button, if any, is theirs. Everything else is already done.
 
 ## Autonomous execution contract
@@ -365,6 +367,9 @@ touched. Read it explicitly before planning in its area.
   promise what is not real). Then the one for the area: `rules/ai-calls.md`, `rules/data.md`,
   `rules/tests-and-numbers.md`, `rules/auth-and-security.md`, `rules/mobile-apps.md`,
   `rules/translations.md`, `rules/search-pages.md` and `rules/store.md`.
+- `rules/site-basics.md`: what every site ships with on day one (tab icon, iPhone icon, a share
+  image on every page, titles, 404, robots, sitemap, brand on sign-in, payment and email), and
+  `bin/site-basics.mjs`, which checks a live or preview link for them.
 - `TOOLS.md`: per-tool detail, the guard inventory, the incident record, auto mode, Search
   Console, machine hygiene.
 

@@ -13,8 +13,11 @@ list. The review MEASURES before it suggests, and it never edits the harness on 
 
 1. **Measure the sessions.** Run the scanner. It reads every transcript touched since the
    last review and prints: classifier denials by reason, usage-limit stops, MCP forms this
-   harness answered, the largest context each session reached, compactions, and which
-   Claude Code build each session ran on.
+   harness answered, the largest context each session reached, compactions, which
+   Claude Code build each session ran on, and three rule-following counts (PRs opened with
+   `--base main`, the shape of deletes, helpers launched together). If those counts slip, the
+   always-loaded file has grown past what gets followed: that is the signal to trim it, not
+   its line count.
 
        py -3 ~/.claude/skills/harness-review/scripts/review.py
 

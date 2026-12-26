@@ -96,6 +96,11 @@ on "décédé" because JavaScript word boundaries are ASCII-only. `\bsex\b` miss
 #114, #256). Use `\p{L}\p{N}` with the `u` flag, compare whole list entries and not substrings,
 and keep a must-match and a must-not-match list of real strings for every pattern.
 
+*Docs check, 26 Dec 2026.* For languages written without spaces (Chinese, Japanese, Thai) no
+boundary pattern finds a word. Split with `Intl.Segmenter(locale, { granularity: 'word' })` and
+compare whole segments.
+(developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/Segmenter)
+
 **12. Store a language-neutral value and translate only on display.** Choice chips were stored
 in the screen's language, so a Vietnamese player's choice reached the model in Vietnamese. A
 script passed a raw "fr-FR" to an exact-id lookup, so French, Spanish and Arabic readers got an

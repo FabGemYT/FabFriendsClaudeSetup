@@ -106,8 +106,10 @@ the standing bans; this file holds what the work taught.
   alone), fix every text color, and check on a real phone before anything goes live.
 - Follow-ups for consumables: 1, 2, 3, 6 and 12 months after delivery, stopping the moment the
   buyer reorders, never more than one a month, one-tap unsubscribe. US law (CAN-SPAM) requires a
-  postal address in marketing emails, not in order emails; a registered agent's or a mail-
-  service address works. Start only once orders are marked delivered.
+  postal address in marketing emails, not in order emails: a street address, a PO box
+  registered with the US Postal Service, or a private mailbox at a registered mail-receiving
+  service. A registered agent's address is not on the FTC's list, and an opt-out must be
+  honoured within 10 business days (FTC compliance guide, checked 26 Dec 2026). Start only once orders are marked delivered.
 
 ## Mockups on a Design canvas, verified locally
 - `.dc.html` artboards support state, `onClick`, `<sc-for>` and `<sc-if>`. Uploaded images give

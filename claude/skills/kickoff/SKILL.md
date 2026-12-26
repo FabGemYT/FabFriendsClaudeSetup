@@ -164,6 +164,9 @@ Only the safe first foundation:
 - Base app shell
 - Design system foundations (tokens, base components)
 - Vercel-compatible defaults (no hardcoded ports, env handling clean)
+- For a site: the basics in ~/.claude/rules/site-basics.md, built now and not at launch (tab icon
+  and iPhone icon from the real logo, one shared metadata helper that puts a share image on
+  every page, a 404 page, robots and sitemap, the starter's own files and title removed)
 
 Do NOT build every feature from the PRD yet.
 

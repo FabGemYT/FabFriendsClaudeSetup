@@ -36,6 +36,12 @@ mailed the literal string `data:text/html;base64,…`. (`resend@4` has no `email
 SDK helper `emails.receiving.forward()` exists only on newer majors and does not let you set
 Reply-To, which is the whole point of forwarding. Call the REST endpoint.)
 
+*Docs check, 26 Dec 2026.* Resend's page now describes `html_format` differently: it controls how
+pictures inside the HTML come back (`data_uri`, the default, inlines them as base64; `cid` keeps
+references that match `attachments[].content_id`), and `html` itself is ordinary HTML. The whole
+body arriving as one `data:` string was measured in August 2026. Keep the decode, but only when the
+value starts with `data:`. (resend.com/docs/api-reference/emails/retrieve-received-email)
+
 **3. EVERY WEBHOOK URL MUST BE THE BARE DOMAIN.** `www.` 308-redirects, and senders differ on
 whether they follow that on POST. Measured: **Svix (Resend) does NOT follow it**: a live web game's
 inbound forwarder never ran for two days and mail only arrived because a course site's site happened to
@@ -48,6 +54,12 @@ MAP (`{"payment.captured": true}`); an array is read as indices and 400s with
 
 **The general rule: a published address that bounces, or forwards an empty message, is worse than
 no address at all**, because it reads as a working channel to the sender and to App Review. When
-adding inbound mail to any new site, check all four: apex MX record exists, webhook on the bare
+adding inbound mail to any new site, check all four: an MX record for Resend exists on the receiving domain, webhook on the bare
 domain, domain filter present, and **send a real test message and open it**: delivery is not
 proof, only the body is.
+
+
+*Docs check, 26 Dec 2026.* Resend only receives when its MX record has the lowest priority number on
+that domain. On a domain that already has a real mailbox, put the record on a subdomain. And verify
+the receiving domain: Resend drops mail for one that is not verified.
+(resend.com/docs/dashboard/receiving/custom-domains)

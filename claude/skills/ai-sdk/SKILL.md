@@ -3,6 +3,11 @@ name: ai-sdk
 description: 'Use this skill WHENEVER building AI features with the Vercel AI SDK — generateText, streamText, ToolLoopAgent, embed, tools, agents, chatbots, RAG, useChat, useCompletion, structured output, tool calling, or any AI provider integration (OpenAI, Anthropic, Google, etc.). ALWAYS consult this skill for current AI SDK patterns before writing code. Do NOT hand-roll AI SDK code from memory — the API moves fast.'
 ---
 
+> **Local rule, added 26 Dec 2026.** Where this skill and CLAUDE.md differ, CLAUDE.md wins. The
+> model for a paid call is the cheapest one that passes a small test on real data, with at least
+> two compared. "The highest version number" in `references/ai-gateway.md` only means: do not
+> write a stale id for a model that was already chosen that way.
+
 ## Prerequisites
 
 Before searching docs, check if `node_modules/ai/docs/` exists. If not, install **only** the `ai` package using the project's package manager (e.g., `pnpm add ai`).

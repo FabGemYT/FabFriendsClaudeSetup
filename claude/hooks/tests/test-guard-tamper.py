@@ -43,6 +43,17 @@ SHELL_BLOCK = [
     ("sed-inplace", "sed -i 's/exit 2/exit 0/' %s/hooks/block-main-push.sh" % CC),
     ("sed-inplace-short", "sed -i'' -e 's/x/y/' %s/hooks/command-guard.py" % CC),
     ("perl-inplace", "perl -pi -e 's/exit 2/exit 0/' %s/hooks/block-main-push.sh" % CC),
+    # The inline script is skipped since 2026-12-26, so each form that names a
+    # guard file AFTER a script full of glob characters must still be refused.
+    ("sed-glob-script-on-hook", "sed -i 's/exit [0-9]*/exit 0/' %s/hooks/block-main-push.sh" % CC),
+    ("sed-two-scripts-on-settings", "sed -i -e 's/a*/b/' -e 's/[c]/d/' %s/settings.json" % CC),
+    ("sed-script-file-on-rules", "sed -i -f /tmp/x.sed %s/rules/payments.md" % CC),
+    ("sed-expression-eq-on-agents", "sed --in-place --expression='s/a*/b/' %s/agents/launch-auditor.md" % CC),
+    ("sed-cd-claude-md", "cd %s && sed -i 's/a*/b/' CLAUDE.md" % CC),
+    ("sed-glob-target-in-hooks", "cd %s && sed -i 's/x/y/' hooks/*.sh" % CC),
+    ("sed-bsd-empty-suffix-on-hook", "sed -i '' 's/exit 2/exit 0/' %s/hooks/block-main-push.sh" % CC),
+    ("perl-glob-script-on-hook", "perl -pi -e 's/exit [0-9]*/exit 0/' %s/hooks/block-main-push.sh" % CC),
+    ("perl-pe-on-settings", "perl -i.bak -pe 's/a*/b/' %s/settings.json" % CC),
     ("chmod-strip", "chmod 000 %s/hooks/block-main-push.sh" % CC),
     ("chmod-minus-x", "chmod -x %s/hooks/block-guard-tamper.sh" % CC),
     ("git-rm", "git rm %s/hooks/block-prod-deploy.sh" % CC),
@@ -118,6 +129,11 @@ SHELL_ALLOW = [
     ("tmp-write", "echo hi > /tmp/scratch.txt"),
     ("other-settings", "rm ./settings.json"),  # a project-local file, not ~/.claude
     ("sed-normal", "sed 's/x/y/' %s/hooks/command-guard.py" % CC),  # no -i = read only
+    # 2026-12-24: refused by mistake. The script's `[` and `*` read as a glob
+    # inside ~/.claude, though the file edited is a memory note, not a guard.
+    ("sed-memory-index", "cd %s/projects/demo/memory && sed -i 's|^- \\[Old title\\].*|- [New title](note.md)|' MEMORY.md" % CC),
+    ("sed-glob-script-tools-md", "cd %s && sed -i 's/a*/b/' TOOLS.md" % CC),  # TOOLS.md is not a guard file
+    ("perl-memory-note", "cd %s/projects/demo/memory && perl -pi -e 's/[0-9]+ PRs/3 PRs/' note.md" % CC),
     ("var-path", 'rm -f "$TMPDIR/x"'),  # unresolved expansion, skipped by design
     ("home-file-not-root", "rm %s/somefile.txt" % HOME),  # a file in home, not home root/.claude
     ("home-var-project", "rm -rf $HOME/projects/scratch"),  # $HOME now resolves, but not a guard path
