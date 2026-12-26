@@ -448,12 +448,15 @@ create.roblox.com/docs/studio/mcp (updated 2026-12-18). Nothing to install on th
   Servers).
 - For Claude Code, Quick connect shows a command to run in the game's own folder:
   `claude mcp add --transport stdio Roblox_Studio -- "cmd.exe" "/c" "cd /d %LOCALAPPDATA%\Roblox && .\mcp.bat"`.
-  Run it there, in the project (never `--scope user`): it adds 49 tools (counted 26 Dec 2026;
-  Roblox's page lists fewer). The tools are then named `mcp__Roblox_Studio__*`.
+  Run it there, in the project (never `--scope user`): it adds about 50 tools (49 counted at
+  mid-day on 26 Dec 2026 and 50 that evening on the same Studio build, so the list changes
+  without an update; Roblox's page lists fewer). The tools are then named
+  `mcp__Roblox_Studio__*`.
 - Proven on this machine on 2026-12-26 with Studio closed: the bridge starts and answers as
-  `RobloxStudio` (protocol 2025-06-18), `list_roblox_studios` returns an empty list, and it
-  lists no other tools until Studio is running. Its own instructions say to call
-  `list_roblox_skills` and `get_roblox_skill` before any Roblox task.
+  `RobloxStudio` (protocol 2025-06-18) and `list_roblox_studios` returns an empty list. At
+  mid-day it listed no other tools until Studio was running; that evening it listed all 50
+  with Studio closed. So a short tool list is not a broken bridge. Its own instructions say to
+  call `list_roblox_skills` and `get_roblox_skill` before any Roblox task.
 - Proven end to end the same day with Studio open: at the start page the bridge listed 49
   tools, `list_place` returned the templates, `open_place` opened a new Baseplate place in
   about eight seconds, and `execute_luau` in the Edit data model returned the workspace's
@@ -461,16 +464,55 @@ create.roblox.com/docs/studio/mcp (updated 2026-12-18). Nothing to install on th
   before Studio attaches to it, so call `list_roblox_studios` until it lists one. And
   `close_place` on a place that was never saved waits 60 seconds on Studio's save prompt and
   gives up, so a throwaway test place is closed by a person, or with the Studio process.
-- **What the bridge may do by default is wide.** `get_permissions` that day listed 175
-  permissions, 150 of them allowed for experiences with no settings of their own. They are
-  used through one tool, `open_cloud_invoke` (signed requests to Roblox's Open Cloud API), and
-  the allowed ones included publishing a place (`universe-places:write`, `universe:publish`),
-  badges that spend Robux, developer products, game passes and group roles. Roblox's own gate
-  is Studio's start page, Background agents, Permissions: a permission switched off there can
-  only come back through `request_permission_change`, which asks in Studio. Publishing and
-  spending Robux are the owner's buttons, so on day one of the Roblox project read
-  `get_permissions` and settle those two before building. No harness guard covers
-  `open_cloud_invoke` yet.
+- **What the bridge may do by default is wide, and a harness guard covers it (since
+  2026-12-26).** `get_permissions` that day listed 175 permissions, 150 of them on for
+  experiences with no settings of their own (174 are permissions for Roblox's web API, one is
+  plugin access). They are used through one tool, `open_cloud_invoke`: a signed request to any
+  address under apis.roblox.com. The same tool name reads a game's settings, makes a game pass
+  or spends Robux, so the guard reads the request and not the name (`roblox_request` in
+  `hooks/command-guard.py`, on the `mcp__.*` matcher).
+  - *Stops for the owner's yes:* publishing a place (an asset update that says
+    `published: true`, or the older place route unless it says `versionType=Saved`); making a
+    game public or taking it offline; creating a badge (Roblox gives five a day per game free,
+    then charges 100 Robux each); an upload that states a Robux fee (`expectedPrice` above 0);
+    paid ads; the publish deposit and its refund; marketplace items that charge a fee; and
+    every change to Roblox's paid Extended Services (a payment, a payment method, the billing
+    account, a game's monthly budget). The stop message prints the token to write after the owner's
+    yes. It names the tool, the method and the address, and it must match exactly, so one yes
+    covers one request.
+  - *Stays free:* everything else. Saving a place, model and image uploads that state no fee,
+    scripts, data stores, server restarts, and product config (game passes, developer
+    products, subscriptions, prices).
+  - *Where the list comes from:* the file Roblox publishes of every request its web API
+    accepts (`content/en-us/reference/cloud/openapi.json` in `github.com/Roblox/creator-docs`).
+    On 2026-12-26 it held 1,264 requests, 740 of them reachable with a permission. The rules
+    stop 25 and pass 715. Check it again in about ten seconds with
+    `py -3 ~/.claude/hooks/tests/replay-roblox-requests.py <openapi.json> [permissions.json]`:
+    it sends the whole file through the hook and lists the requests that change something,
+    mention money and still pass. Read that list when Roblox's file changes. The rules match
+    exact requests and never the word "publish": 31 reachable requests carry it, and 26 of
+    them are everyday work (cross-server messages, config drafts, eligibility reads).
+  - *What was switched on that day:* 19 of the 25 (place publishing, uploads, badges, the
+    deposit, public and offline, all nine paid-services requests). The three ad requests were
+    off, and the three marketplace requests need a permission Studio does not offer.
+  - *What the bridge cannot do today:* by its own description `open_cloud_invoke` uploads
+    asset files only (`.rbxl` and `.rbxlx` are not on its list) and sends JSON or form
+    fields, so it cannot carry a place file. The two place rules are for the day Roblox opens
+    that. Not tried: a real publish.
+  - *Not decided, so free:* rolling an asset back to an earlier version (Roblox's reference
+    does not say whether players then get that version), a community announcement, and an
+    update notice to players.
+  - *Other routes to the same outcomes.* The shell: none that day, since no Roblox key is on
+    file and no publishing tool (rojo, rbxcloud, mantle) is installed. If the Roblox project
+    adds a key or `rojo upload`, that route needs the same stops. Luau: Roblox's engine
+    reference says `AssetService:SavePlaceAsync` saves **and publishes** unless it is given
+    `SaveWithoutPublish = true`, on a place that has that setting switched on or was made by
+    `CreatePlaceAsync`. No guard reads Luau. Never call it through `execute_luau`, and say so
+    before writing it into a game script. Not tried in Studio.
+  - Roblox's own gate also exists: Studio's start page, Background agents, Permissions. A
+    permission switched off there comes back only through `request_permission_change`, which
+    asks in Studio at the laptop. Chat cannot answer it and a yes there stays on, which is
+    why the harness guard, which asks in chat per request, is the one in use.
 - What it gives: read and edit scripts (`script_read`, `multi_edit`, `script_grep`), run Luau in
   the edit, client or server data model (`execute_luau`), start and stop a playtest, read the
   output log, take screenshots, move a character and send keys and mouse, inspect the game
@@ -493,8 +535,9 @@ Roblox project and keep one:
   phase at a time.
 - *Rojo, community-built and mature (`rojo-rbx/rojo`, active in December 2026).* Below.
 
-**Publishing is the owner's button.** Saving never publishes. Publish to Roblox is the same kind
-of step as a store submit.
+**Publishing is the owner's button.** Saving through the bridge (`save_place`) never publishes.
+Publish to Roblox is the same kind of step as a store submit, and the guard above stops the web
+requests that do it.
 
 **Rojo (filesystem to Studio sync):** manage it with the Rokit toolchain manager so
 the version is pinned per project.
@@ -1778,6 +1821,22 @@ Pinned by 9 new block cases (a glob-filled script followed by a guard file, two 
 two perl forms) and 3 new allow cases in `test-guard-tamper.py`, 86 of 86. The three allow cases
 fail on the old guard, so they are real. The other ten suites pass unchanged (routine work 71 of
 71, MCP coverage 43 of 43).
+
+**2026-12-26 -- one tool name with a whole web API behind it (Roblox).** Roblox Studio's bridge
+sends any request to Roblox's web API through one tool, `open_cloud_invoke`, with the account's
+own authority, and 150 of its 175 permissions were on by default. A rule on the tool's name
+cannot judge that, so the MCP guard gained its first entry that reads the request: the method,
+the address, and the one field that turns a save into a publish or a free upload into a paid
+one. Three things worth keeping. (1) The list came from the vendor's own file of every request,
+sent through the hook, not from reasoning about it: 25 of 740 stop. (2) The first scan for money
+read only top-level field names. It missed a monthly budget one level down and an upload fee
+two levels down, and it reported a clean list while doing so. The replay script now reads field
+names at every depth. A scan that comes back clean has to be asked what it cannot see. (3) The
+approval for this entry must match the whole action. With the usual substring match, a yes for
+the publish deposit would also open its refund, because one address begins with the other.
+Pinned by 29 block cases (all 25 requests one by one, plus four other ways to write one), 19
+allow cases and 6 token cases in `test-mcp-guard.py` (91 of 91, 15 of 15); routine work 71 of
+71. It has not fired on real work yet. Count how often it does at the next review.
 
 ## Auto mode, and what actually causes friction (measured 2026-08-16)
 

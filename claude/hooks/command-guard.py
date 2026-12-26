@@ -1997,9 +1997,182 @@ MCP_BLOCK = (
      "URL is yours to create freely."),
 )
 
+# ROBLOX: ONE TOOL NAME WITH A WHOLE WEB API BEHIND IT (2026-12-26).
+#
+# Roblox Studio's bridge has a tool, `open_cloud_invoke`, that sends a signed
+# request to any address under apis.roblox.com with the account's own authority.
+# A rule on the tool's name cannot judge it: the same name reads a game's
+# settings, makes a game pass, or spends Robux. So this entry reads the REQUEST:
+# the method, the path, and on the upload routes the one field that turns a save
+# into a publish or a free upload into a paid one.
+#
+# WHERE THE LIST COMES FROM. Roblox publishes every request its web API accepts
+# (content/en-us/reference/cloud/openapi.json in github.com/Roblox/creator-docs).
+# Read on 2026-12-26: 1,264 requests, 740 of them reachable with a permission the
+# bridge can hold. These rules stop 25 of the 740 and pass the other 715. That is
+# measured, not reasoned: hooks/tests/replay-roblox-requests.py sends the whole
+# file through this hook and prints both lists, and it is how the rules are
+# checked again when Roblox adds requests.
+#
+# 20 of the 25 always stop. The other 5 stop only in the form that publishes or
+# pays: a place upload that says `published: true`, the older place route unless
+# it says `versionType=Saved`, and an asset upload that states a fee above 0.
+#
+# MATCH THE REQUEST, NEVER THE WORD. 31 of the 740 carry "publish" in their
+# address or permission, and 26 of those are ordinary work: cross-server messages
+# (`:publishMessage`), config drafts, dashboards, eligibility reads, the upload
+# steps that follow a save. A rule on the word would stop every one of them, and
+# every false positive this layer has produced came from matching text over
+# operations.
+#
+# FREE ON PURPOSE: saving a place without publishing it, uploads that state no
+# fee, data stores, server restarts, and product config (game passes, developer
+# products, subscriptions, prices). Product config is the owner's own and is not
+# gated for any other money provider either.
+#
+# NOT DECIDED HERE, so free until the owner says otherwise: rolling an asset back
+# to an earlier version (Roblox's reference does not say whether players then get
+# that version), a community announcement, and an update notice to players.
+_ROBLOX_PUBLISHED_TEXT = re.compile(r'"published"\s*:\s*"?\s*true', re.I)
+_ROBLOX_FEE_TEXT = re.compile(r'"expectedPrice"\s*:\s*"?\s*[1-9]', re.I)
+
+
+def _roblox_body_has(value, key, test, text, depth=0):
+    """True if a request body holds the field `key` with a value that passes
+    `test`, at any depth.
+
+    Roblox's asset requests are a form whose `request` field is itself JSON, so a
+    string that holds JSON is opened too. Only a FIELD counts: the same words
+    inside a description are text, not a setting. JSON that will not parse is
+    judged by its text, so a malformed request is not read as "nothing here"."""
+    if depth > 6:
+        return False
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw.startswith(("{", "[")):
+            return False
+        try:
+            return _roblox_body_has(json.loads(raw), key, test, text, depth + 1)
+        except Exception:
+            return bool(text.search(raw.replace("\\", "")))
+    if isinstance(value, dict):
+        for name, inner in value.items():
+            if str(name).lower() == key and test(inner):
+                return True
+            if _roblox_body_has(inner, key, test, text, depth + 1):
+                return True
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_roblox_body_has(inner, key, test, text, depth + 1)
+                   for inner in value)
+    return False
+
+
+def _roblox_published(body):
+    """The body says `published: true`: the field that turns a save into a
+    publish. Roblox's guide: without it the upload is saved, not published."""
+    return _roblox_body_has(
+        body, "published",
+        lambda v: v is True or str(v).strip().lower() == "true",
+        _ROBLOX_PUBLISHED_TEXT)
+
+
+def _roblox_pays_fee(body):
+    """The body agrees to an upload fee: `expectedPrice` above 0. Roblox's own
+    examples send `expectedPrice: 0` on a free upload, and Roblox refuses an
+    upload that costs more than the number given, so only above 0 can spend."""
+    def above_zero(v):
+        try:
+            return not isinstance(v, bool) and float(str(v).strip()) > 0
+        except Exception:
+            return False
+    return _roblox_body_has(body, "expectedprice", above_zero, _ROBLOX_FEE_TEXT)
+
+
+def _roblox_saves_only(query):
+    """True only when the older place route says `versionType=Saved`, and says
+    nothing else. Roblox's reference names two values (Saved, Published) and no
+    default, so a request that does not say Saved is treated as a publish."""
+    kinds = [value.strip().lower()
+             for key, _, value in (part.partition("=") for part in query.split("&"))
+             if key.strip().lower() == "versiontype"]
+    return bool(kinds) and all(kind == "saved" for kind in kinds)
+
+
+_ROBLOX_PUBLISH_WHY = (
+    "This publishes a Roblox place: every player gets this version at once. "
+    "Publishing is the user's own button, the same kind of step as a store "
+    "submit. Saving a place is free and never publishes.")
+
+# (methods, path, extra test on (query, body) or None, why it stops)
+ROBLOX_STOPS = (
+    (("PATCH",), re.compile(r"^/assets/v1/assets/[^/:]+(:multipartUpload)?$", re.I),
+     lambda query, body: _roblox_published(body), _ROBLOX_PUBLISH_WHY),
+    (("POST",), re.compile(r"^/universes/v1/[^/]+/places/[^/]+/versions$", re.I),
+     lambda query, body: not _roblox_saves_only(query), _ROBLOX_PUBLISH_WHY),
+    (("POST", "PATCH"),
+     re.compile(r"^/assets/v1/assets(/[^/:]+)?(:multipartUpload)?$", re.I),
+     lambda query, body: _roblox_pays_fee(body),
+     "This upload agrees to pay a Robux fee from the user's balance (it sets "
+     "`expectedPrice` above 0). An upload that states no fee is free and runs."),
+    (("POST",),
+     re.compile(r"^/(legacy-develop/)?v1/universes/[^/]+/(activate|deactivate)$", re.I),
+     None,
+     "This makes a Roblox game public, or takes a public game offline for every "
+     "player."),
+    (("POST",), re.compile(r"^/(legacy-badges/)?v1/universes/[^/]+/badges$", re.I), None,
+     "This creates a Roblox badge, which can spend the user's Robux: Roblox gives "
+     "five free badges per game per day and charges 100 Robux for each one after."),
+    (("POST",), re.compile(r"^/ads-management/v1/campaigns$", re.I), None,
+     "This starts a paid Roblox ad campaign: it spends the user's ad budget."),
+    (("PATCH",),
+     re.compile(r"^/ads-management/v1/campaigns/[^/:]+(/ads/[^/:]+)?$", re.I), None,
+     "This changes a paid Roblox ad campaign, or switches one of its ads on or "
+     "off: it changes what the user's ad budget is spent on."),
+    (("POST",), re.compile(r"^/core-content/v1/transaction/[^/]+(/refund)?$", re.I), None,
+     "This pays or refunds the Robux deposit Roblox holds for publishing a game."),
+    (("POST",),
+     re.compile(r"^/v1/(bundles|collectibles|collectibles/[^/]+/restock)$", re.I), None,
+     "This publishes or restocks a Roblox marketplace item, which charges a Robux "
+     "fee."),
+    # Roblox's paid Extended Services: every request that changes something
+    # there, because billing settings are the user's own. A payment, a payment
+    # method, the billing account, and a game's monthly budget for paid usage.
+    (("POST", "PUT", "PATCH", "DELETE"),
+     re.compile(r"^/service-efficiency-api/v1/", re.I), None,
+     "This changes what the user pays Roblox for its paid Extended Services: a "
+     "payment, a payment method, the billing account, or a game's monthly budget "
+     "for paid usage. Billing settings are the user's own."),
+)
+
+
+def roblox_request(ti):
+    """(why it stops, "METHOD /path") when a Roblox web request is one of the
+    user's own buttons, else None.
+
+    Reads only what the bridge documents: `method`, `endpoint` (a path under
+    apis.roblox.com with its query string) and `body` (JSON in a string). Never
+    raises, and a request it cannot read is not a stop: this route fails open."""
+    if not isinstance(ti, dict):
+        return None
+    method = str(ti.get("method") or "").strip().upper()
+    endpoint = re.sub(r"^https?://[^/?#]+", "", str(ti.get("endpoint") or "").strip(),
+                      flags=re.I)
+    path, _, query = endpoint.split("#", 1)[0].partition("?")
+    path = "/" + re.sub(r"/{2,}", "/", path).strip("/")
+    body = ti.get("body")
+    for methods, pat, extra, why in ROBLOX_STOPS:
+        if method in methods and pat.search(path) and (
+                extra is None or extra(query, body)):
+            return why, "%s %s" % (method, path)
+    return None
+
+
 # Tool-name suffix -> why the user must be asked in chat first. Matched against
 # the full `mcp__<server>__<tool>` name so a server rename cannot silently drop
-# coverage. `None` means "inspect the payload text instead" (the SQL route).
+# coverage. `None` means "inspect the payload text instead" (the SQL route). A
+# function means the name alone cannot decide: it reads the request and returns
+# (why, what) for the few that stop, and nothing for the rest.
 MCP_CONFIRM = (
     (re.compile(r"__(execute_sql|apply_migration)$", re.I), None),   # SQL: text-scanned
     (re.compile(r"__create_project$", re.I),
@@ -2023,6 +2196,9 @@ MCP_CONFIRM = (
      "This makes a deployment live in production without a merge (a promote or "
      "an alias), the one gate the user keeps for the owner. Ask the owner in chat; after "
      "the owner's yes, record it and finish the work."),
+    # Roblox Studio's bridge: one tool, Roblox's whole web API. The request
+    # decides (roblox_request above), so nearly every call through it is free.
+    (re.compile(r"__open_cloud_invoke$", re.I), roblox_request),
 )
 
 # Explicit escapes from the patterns above. Named individually so adding a tool
@@ -2072,7 +2248,7 @@ CONFIRM_MSG = (
     "(action: %s)")
 
 
-def consume_approval(action):
+def consume_approval(action, exact=False):
     """Single-use approval token, written only after the user says yes in chat.
 
     WHY A FILE: MCP tool calls carry no command string, so there is nowhere to
@@ -2096,7 +2272,14 @@ def consume_approval(action):
         return False
     # Substring either way: the recorded token may name the tool while the guard
     # computed a SQL verb, or the reverse. Both are deliberate approvals.
-    ok = granted.lower() in action.lower() or action.lower() in granted.lower()
+    # `exact` is for a tool whose name says nothing about the outcome (Roblox's
+    # web requests): there the token must be the whole action, or a yes for one
+    # address would also open every address that begins with it (a deposit and
+    # its refund, a campaign and its ads).
+    if exact:
+        ok = granted.lower() == action.lower()
+    else:
+        ok = granted.lower() in action.lower() or action.lower() in granted.lower()
     if ok:
         try:
             os.remove(APPROVAL_FILE)
@@ -2143,9 +2326,19 @@ def guard_mcp(payload):
             emit_warn(DATA_LOSS_SQL_MSG % hit)
         # Money and public-publishing still stop. Those are the "last step"
         # category the owner reserved, and they have never produced a false positive.
-        if consume_approval(tool):
+        action, exact = tool, False
+        if callable(reason):
+            # One name, many outcomes: the request decides, and the approval
+            # names that one request, so a yes for a badge is not a yes for a
+            # payment.
+            found = reason(ti)
+            if not found:
+                sys.exit(0)
+            reason, what = found
+            action, exact = "%s %s" % (tool, what), True
+        if consume_approval(action, exact):
             sys.exit(0)
-        block(CONFIRM_MSG % (reason, _shq(tool), tool))
+        block(CONFIRM_MSG % (reason, _shq(action), action))
 
     sys.exit(0)
 

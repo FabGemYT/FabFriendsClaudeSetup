@@ -146,8 +146,9 @@ This sits above every "autonomy" line in this file. Autonomy is for work, not fo
 - **Context first, on anything substantive.** Before planning or changing anything, read the
   history that explains why things are the way they are: the conversation, `git log` and PRs,
   the repo's docs and memory, and the rules that apply. Verify from sources. Never guess.
-- **"Lmk the plan", "research", "brainstorm" means plan only.** Answer with the plan in simple
-  terms. Implement nothing until they say so.
+- **"Lmk the plan", "research", "brainstorm", "do not implement yet" means plan only.** Answer
+  with the plan in simple terms. A yes inside such a message is still discussion: nothing changes
+  until they approve without that line.
 - **"Approved", "go", "do it" means end to end.** Execute the whole approved plan autonomously,
   in as many steps and PRs as it needs, then report.
 - **No over-engineering.** What runs today works; preserve it. Smallest change, proven pipelines

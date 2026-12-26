@@ -29,6 +29,18 @@ These spawn a Python process per guard per case, so the full suite takes a coupl
 of minutes. Run it after ANY edit to `command-guard.py` or the four
 `block-*.sh` wrappers.
 
+One file here is not a suite and is run by hand:
+
+```bash
+py -3 hooks/tests/replay-roblox-requests.py <openapi.json> [permissions.json]   # ~10 s
+```
+
+It sends every request in Roblox's published web API through the MCP guard and
+prints what stops, plus the requests that change something, mention money and
+still pass. It needs Roblox's own file (about 6 MB, from
+`github.com/Roblox/creator-docs`), so `/health` does not run it. The same 25
+requests are pinned one by one in `test-mcp-guard.py`, which is a suite.
+
 ## What the cases came from
 
 An adversarial audit on 2026-07-30 executed 250+ payloads against the live hooks
