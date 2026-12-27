@@ -20,9 +20,9 @@ when Roblox adds requests, or when the bridge can do more than it could.
                     saved to a file. Adds whether each stopped request's
                     permission is switched on.
 
-Measured 2026-12-26: 1264 requests, 740 a permission can reach, 356 of those
-change something. Stopped 25 (20 always, 5 only in the form that publishes or
-pays a fee), passed 715.
+Measured 2026-12-27: 1264 requests, 740 a permission can reach, 356 of those
+change something. Stopped 27 (22 always, 5 only in the form that publishes or
+pays a fee), passed 713.
 
 HOW TO READ IT. The first list is what stops. The second is the one to read when
 the numbers move: requests that change something, mention money, and are NOT

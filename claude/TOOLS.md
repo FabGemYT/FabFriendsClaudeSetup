@@ -477,31 +477,43 @@ create.roblox.com/docs/studio/mcp (updated 2026-12-18). Nothing to install on th
     then charges 100 Robux each); an upload that states a Robux fee (`expectedPrice` above 0);
     paid ads; the publish deposit and its refund; marketplace items that charge a fee; and
     every change to Roblox's paid Extended Services (a payment, a payment method, the billing
-    account, a game's monthly budget). The stop message prints the token to write after the owner's
-    yes. It names the tool, the method and the address, and it must match exactly, so one yes
-    covers one request.
+    account, a game's monthly budget). Since 2026-12-27 also two messages to players, which
+    cost nothing but cannot be unsent: publishing a community announcement (everyone who can
+    see the community reads it, and members who opted in are notified) and a game update
+    notice (every opted-in player; Roblox allows one every three days, 60 characters). Show
+    the owner the exact words in chat before either. The stop message prints the token to write
+    after the owner's yes. It names the tool, the method and the address, and it must match exactly,
+    so one yes covers one request.
   - *Stays free:* everything else. Saving a place, model and image uploads that state no fee,
     scripts, data stores, server restarts, and product config (game passes, developer
     products, subscriptions, prices).
   - *Where the list comes from:* the file Roblox publishes of every request its web API
     accepts (`content/en-us/reference/cloud/openapi.json` in `github.com/Roblox/creator-docs`).
     On 2026-12-26 it held 1,264 requests, 740 of them reachable with a permission. The rules
-    stop 25 and pass 715. Check it again in about ten seconds with
+    stop 27 and pass 713. Check it again in about ten seconds with
     `py -3 ~/.claude/hooks/tests/replay-roblox-requests.py <openapi.json> [permissions.json]`:
     it sends the whole file through the hook and lists the requests that change something,
     mention money and still pass. Read that list when Roblox's file changes. The rules match
-    exact requests and never the word "publish": 31 reachable requests carry it, and 26 of
+    exact requests and never the word "publish": 31 reachable requests carry it, and 24 of
     them are everyday work (cross-server messages, config drafts, eligibility reads).
-  - *What was switched on that day:* 19 of the 25 (place publishing, uploads, badges, the
-    deposit, public and offline, all nine paid-services requests). The three ad requests were
-    off, and the three marketplace requests need a permission Studio does not offer.
+  - *What was switched on that day:* 19 of the first 25 (place publishing, uploads, badges,
+    the deposit, public and offline, all nine paid-services requests). The three ad requests
+    were off, and the three marketplace requests need a permission Studio does not offer. Of
+    the two added on 27 Dec, the announcement permission (`group.announcement:write`) was on,
+    and the update notice uses `universe:write`, which was not among the 25 that were off.
   - *What the bridge cannot do today:* by its own description `open_cloud_invoke` uploads
     asset files only (`.rbxl` and `.rbxlx` are not on its list) and sends JSON or form
     fields, so it cannot carry a place file. The two place rules are for the day Roblox opens
     that. Not tried: a real publish.
-  - *Not decided, so free:* rolling an asset back to an earlier version (Roblox's reference
-    does not say whether players then get that version), a community announcement, and an
-    update notice to players.
+  - *Left free on purpose (The owner's decision, 2026-12-27):* a notification to one player
+    (`POST /cloud/v2/users/{id}/notifications`; Roblox caps it at one a day per player per
+    game, and testing needs it); drafting an announcement, or editing one (an edit changes the
+    text readers see, with no new notification); and rolling an asset back to an earlier
+    version. On rollback, Roblox's version-history guide (changed 2026-10-13) says restoring a
+    place to an earlier version does not publish it: players keep the live version until
+    someone publishes. That guide describes the restore button in Studio and the dashboard.
+    The web request is not described separately, so on its first real use check that the live
+    version did not change.
   - *Other routes to the same outcomes.* The shell: none that day, since no Roblox key is on
     file and no publishing tool (rojo, rbxcloud, mantle) is installed. If the Roblox project
     adds a key or `rojo upload`, that route needs the same stops. Luau: Roblox's engine
@@ -1837,6 +1849,18 @@ the publish deposit would also open its refund, because one address begins with 
 Pinned by 29 block cases (all 25 requests one by one, plus four other ways to write one), 19
 allow cases and 6 token cases in `test-mcp-guard.py` (91 of 91, 15 of 15); routine work 71 of
 71. It has not fired on real work yet. Count how often it does at the next review.
+
+**2026-12-27 -- two more Roblox stops, and a note of the day before corrected.** On the owner's yes,
+publishing a community announcement and sending a game update notice stop too. Neither costs
+money or publishes a place, but neither can be unsent, and Roblox allows one update notice
+every three days. A notification to one player and an asset rollback stay free by the same
+decision. The correction: the 26 December notes said Roblox does not say whether a rollback
+changes what players get. Its reference for the request does not, but its version-history guide
+does: restoring an earlier version does not publish it. The answer was one page away from the
+page that was read. When a reference is silent, read the guide for the same feature before
+writing that something is not documented. Pinned by 2 block cases and 4 allow cases in
+`test-mcp-guard.py` (97 of 97, 15 of 15); the replay stops 27 and passes 713; routine work 71
+of 71.
 
 ## Auto mode, and what actually causes friction (measured 2026-08-16)
 

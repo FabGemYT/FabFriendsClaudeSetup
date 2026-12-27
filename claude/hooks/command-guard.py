@@ -2009,17 +2009,17 @@ MCP_BLOCK = (
 # WHERE THE LIST COMES FROM. Roblox publishes every request its web API accepts
 # (content/en-us/reference/cloud/openapi.json in github.com/Roblox/creator-docs).
 # Read on 2026-12-26: 1,264 requests, 740 of them reachable with a permission the
-# bridge can hold. These rules stop 25 of the 740 and pass the other 715. That is
+# bridge can hold. These rules stop 27 of the 740 and pass the other 713. That is
 # measured, not reasoned: hooks/tests/replay-roblox-requests.py sends the whole
 # file through this hook and prints both lists, and it is how the rules are
 # checked again when Roblox adds requests.
 #
-# 20 of the 25 always stop. The other 5 stop only in the form that publishes or
+# 22 of the 27 always stop. The other 5 stop only in the form that publishes or
 # pays: a place upload that says `published: true`, the older place route unless
 # it says `versionType=Saved`, and an asset upload that states a fee above 0.
 #
 # MATCH THE REQUEST, NEVER THE WORD. 31 of the 740 carry "publish" in their
-# address or permission, and 26 of those are ordinary work: cross-server messages
+# address or permission, and 24 of those are ordinary work: cross-server messages
 # (`:publishMessage`), config drafts, dashboards, eligibility reads, the upload
 # steps that follow a save. A rule on the word would stop every one of them, and
 # every false positive this layer has produced came from matching text over
@@ -2030,9 +2030,18 @@ MCP_BLOCK = (
 # products, subscriptions, prices). Product config is the owner's own and is not
 # gated for any other money provider either.
 #
-# NOT DECIDED HERE, so free until the owner says otherwise: rolling an asset back
-# to an earlier version (Roblox's reference does not say whether players then get
-# that version), a community announcement, and an update notice to players.
+# MESSAGES TO PLAYERS (The owner's yes, 2026-12-27). Two requests neither publish
+# a place nor cost money, but they cannot be unsent: publishing a community
+# announcement (everyone who can see the community reads it, and members who
+# opted in are notified) and a game update notice (every opted-in player; Roblox
+# allows one every three days). They stop so the owner reads the exact words first.
+#
+# LEFT FREE by the same decision: a notification to one player (Roblox caps it at
+# one a day per player per game, and testing needs it), drafting or editing an
+# announcement, and rolling an asset back to an earlier version. Roblox's
+# version-history guide says restoring a place to an earlier version does not
+# publish it. The web request itself is not described, so the first real use
+# should check that players still get the live version.
 _ROBLOX_PUBLISHED_TEXT = re.compile(r'"published"\s*:\s*"?\s*true', re.I)
 _ROBLOX_FEE_TEXT = re.compile(r'"expectedPrice"\s*:\s*"?\s*[1-9]', re.I)
 
@@ -2143,6 +2152,16 @@ ROBLOX_STOPS = (
      "This changes what the user pays Roblox for its paid Extended Services: a "
      "payment, a payment method, the billing account, or a game's monthly budget "
      "for paid usage. Billing settings are the user's own."),
+    # Messages to players. They cost nothing, but they cannot be unsent.
+    (("POST",),
+     re.compile(r"^/v1/groups/[^/]+/announcements/drafts/[^/]+/publish$", re.I), None,
+     "This publishes an announcement to the user's Roblox community: everyone who "
+     "can see the community's announcements can read it, and members who opted in "
+     "are notified. It cannot be unsent. Show the owner the exact words first."),
+    (("POST",), re.compile(r"^/game-update-notifications/v1/publish/[^/]+$", re.I), None,
+     "This sends a game update notice to every player who opted in. Roblox allows "
+     "one every three days and 60 characters, and it cannot be unsent. Show the owner "
+     "the exact words first."),
 )
 
 

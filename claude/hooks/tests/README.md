@@ -38,7 +38,7 @@ py -3 hooks/tests/replay-roblox-requests.py <openapi.json> [permissions.json]   
 It sends every request in Roblox's published web API through the MCP guard and
 prints what stops, plus the requests that change something, mention money and
 still pass. It needs Roblox's own file (about 6 MB, from
-`github.com/Roblox/creator-docs`), so `/health` does not run it. The same 25
+`github.com/Roblox/creator-docs`), so `/health` does not run it. The same 27
 requests are pinned one by one in `test-mcp-guard.py`, which is a suite.
 
 ## What the cases came from

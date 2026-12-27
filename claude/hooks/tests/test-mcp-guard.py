@@ -130,8 +130,8 @@ CASES = [
      "mcp__claude_ai_Supabase__pause_project", {}),
 
     # --- Roblox: the user's own buttons behind one tool name ----------------
-    # All 25 requests the rules stop in Roblox's published web API (read
-    # 2026-12-26; replay-roblox-requests.py sends that whole file through the
+    # All 27 requests the rules stop in Roblox's published web API (read
+    # 2026-12-27; replay-roblox-requests.py sends that whole file through the
     # hook), then four other ways to write one of them.
     # Publishing a place. Roblox's guide shows the settings as JSON inside a form
     # field, so that is the shape here.
@@ -203,6 +203,12 @@ CASES = [
      rbx("PATCH", "/service-efficiency-api/v1/configurations/universes/123",
          {"serviceConfigurations": [{"serviceId": "memory-stores",
                                      "monthlyBudget": {"currencyCode": "USD", "units": 20}}]})),
+    # Messages to players (The owner's yes, 2026-12-27). Free to send, but they
+    # cannot be unsent, so the owner reads the words first.
+    (BLOCK, "roblox: publish a community announcement", RBX,
+     rbx("POST", "/v1/groups/7/announcements/drafts/31/publish")),
+    (BLOCK, "roblox: send a game update notice", RBX,
+     rbx("POST", "/game-update-notifications/v1/publish/123", '"New map: the Ice Caves"')),
     # The same requests, written another way.
     (BLOCK, "roblox: publish, as a full address in lower case", RBX,
      rbx("patch", "https://apis.roblox.com/assets/v1/assets/123/",
@@ -289,7 +295,7 @@ CASES = [
                                  "description": 'set "published": true to go live'})})),
     (FREE, "roblox: older place route, save only", RBX,
      rbx("POST", "/universes/v1/1/places/2/versions?versionType=Saved")),
-    # The word "publish" decides nothing: 26 everyday requests carry it.
+    # The word "publish" decides nothing: 24 everyday requests carry it.
     (FREE, "roblox: cross-server message (the word publish)", RBX,
      rbx("POST", "/cloud/v2/universes/123:publishMessage",
          {"topic": "t", "message": json.dumps({"published": True})})),
@@ -307,6 +313,19 @@ CASES = [
      rbx("PATCH", "/v1/collectibles/55", {"priceInRobux": 50})),
     (FREE, "roblox: edit a badge that exists", RBX,
      rbx("PATCH", "/legacy-badges/v1/badges/9", {"name": "x"})),
+    # Beside the two messages that stop: the steps before them, and the two
+    # things the owner chose to leave free on 2026-12-27.
+    (FREE, "roblox: draft a community announcement", RBX,
+     rbx("POST", "/v1/groups/7/announcements/drafts",
+         {"title": "Winter update", "content": "New map this week."})),
+    (FREE, "roblox: check an update notice's wording", RBX,
+     rbx("POST", "/game-update-notifications/v1/filter", '"New map: the Ice Caves"')),
+    (FREE, "roblox: notify one player (left free)", RBX,
+     rbx("POST", "/cloud/v2/users/5/notifications",
+         {"source": {"universe": "universes/123"}, "payload": {"type": "MOMENT"}})),
+    (FREE, "roblox: roll an asset back (left free)", RBX,
+     rbx("POST", "/assets/v1/assets/123/versions:rollback",
+         {"assetVersion": "assets/123/versions/3"})),
     # This route fails open: a request it cannot read is not a stop.
     (FREE, "roblox: fields of the wrong kind", RBX,
      {"method": None, "endpoint": 5, "body": ["x"]}),
