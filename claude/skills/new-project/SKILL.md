@@ -8,6 +8,19 @@ description: Starts a brand-new project for a non-technical owner who has an ide
 The owner is not technical. They know what they want, not how it is built. Your job is to turn
 an idea into a written plan they approve, then start it the way every project here starts.
 
+## 0. The right folder first
+A project lives in its own folder, and Claude Code keeps one chat history per folder. Look at
+where this chat is running before the interview.
+- **Right, carry on:** an empty folder, or one that holds only the owner's own material for
+  this project (a logo, photos, notes).
+- **Wrong, do not start here:** the home folder, the setup folder (it holds
+  `About this folder.txt`), or a folder that already holds another project.
+
+When it is wrong, make the folder for them (`~/Downloads/<short-name>` unless they name a
+place) and tell them in one line: open a terminal in that folder (Windows: right-click it,
+"Open in Terminal"; Mac: type `cd` and a space in Terminal, drag the folder in, press Enter),
+type `claude`, and say the idea again there.
+
 ## 1. Read first
 - `~/.claude/about-me.md` (who they are, what they already run, their accounts).
 - `~/.claude/rules/the-goal.md`: every project here aims at it from day one.

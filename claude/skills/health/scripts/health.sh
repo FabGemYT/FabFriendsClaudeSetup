@@ -23,6 +23,11 @@ OK=0; WARN=0; FAIL=0
 if ! command -v py >/dev/null 2>&1; then
   py() { [ "$1" = "-3" ] && shift; python3 "$@"; }
 fi
+# A Mac has no `timeout` command. Without this, the GitHub check below read "command not
+# found" as "not signed in" and warned forever. Run the command without a limit there.
+if ! command -v timeout >/dev/null 2>&1; then
+  timeout() { shift; "$@"; }
+fi
 
 ok()   { OK=$((OK+1));     echo "OK   $1"; }
 warn() { WARN=$((WARN+1)); echo "WARN $1"; }

@@ -1,6 +1,6 @@
 # About the owner
 
-<!-- Claude fills this in during first-time setup (SETUP.md step 6) by asking the owner in
+<!-- Claude fills this in during first-time setup (SETUP.md steps 5 and 7) by asking the owner in
 plain words, and keeps it current. CLAUDE.md imports this file into every session. Updates to
 the shared setup never touch it, so personal rules and lessons belong here. -->
 
